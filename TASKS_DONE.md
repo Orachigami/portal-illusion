@@ -7,4 +7,4 @@ Format: `- [x] <task>` (done) / `- [ ] <task>` (in progress or blocked, with a n
 
 ## 2026-12-03 19:38
 
-- [ ] Test task: Create file hello.txt with "Hello world" inside
+- [x] Test task: Create file hello.txt with "Hello world" inside
