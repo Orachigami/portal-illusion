@@ -143,6 +143,7 @@ back, and stops on the first mismatch.
 2. Run:
    ```lua
    local r = WF.main.run_in_game{
+     api         = _G,   -- this prop's game functions (needed when the bundle ran in another prop)
      point_names = { "point_001", "point_002", "point_003", "point_004" },
      projection  = { type = "perspective", fov_deg = 120, near = 10 },
      prefix      = "PRJ_",
@@ -152,6 +153,9 @@ back, and stops on the first mismatch.
    This builds `UI Layer → PRJ_1 … PRJ_N (UIVerticalBox) → PRJ_IMG (UIImage)`, writes and verifies the 7 options
    on each box, and colors the image. Surplus boxes from a longer earlier chain are deleted.
    `WF.unreal_adapter.remove_chain("PRJ_")` cleans up.
+   If the result is `missing_game_functions`, the bundle cannot reach the `wl_*` functions
+   from where it was executed; pass `api = _G` from the calling prop. `WF.unreal_adapter.check_api()`
+   lists what is missing. Engine errors come back as `engine_error` with the original message.
 3. **Spawn quota:** the game spawns only about 3 new props per executed chunk. If the result is
    `spawn_quota`, run the same call again; existing boxes are reused.
 4. Pure geometry without the UI: `WF.main.solve{points=…, camera=…, projection=…, viewport=…}`.
@@ -194,7 +198,7 @@ Usage:
 ## What is verified, and what still needs the live game
 
 Verified offline, 2026-12-02, LuaJIT 2.1 (see `docs/test_results.txt`):
-- 7,002 checks pass by default, and 26,741 pass with `SEEDS=3000`.
+- 7,007 checks pass by default, and 26,741 pass with `SEEDS=3000`.
 - Projection: matches the pinhole formula, finite and in-viewport on random scenes, exact edge intersections,
   vertex counts 3/4/5/6/7/8, near plane (including points 1e-9 from it), far plane, orthographic, bow-tie input.
 - The session-7g scene from `NOTES.md` reproduces the 8 recorded live vertices to within 0.1 px.

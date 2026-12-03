@@ -35,13 +35,36 @@ unreal_adapter.config = {
   readback_tol = 1e-3,
 }
 
+-- Where the wl_* functions come from. The bundle may be executed in one Lua
+-- prop and called from another; the game functions visible in the bundle's
+-- own environment are not guaranteed to be the caller's. So the caller can
+-- hand over its own table:  WF.unreal_adapter.set_api(_G)  (or opts.api).
 local api = nil
 local function G(name)
-  if api then return api[name] end
-  return _G[name]
+  local f = nil
+  if api then f = api[name] end
+  if f == nil then f = _G[name] end
+  return f
 end
 
 function unreal_adapter.set_api(t) api = t end
+
+-- Names of the game functions this adapter uses that are NOT reachable now.
+unreal_adapter.REQUIRED = {
+  "wl_get_object", "wl_get_object_position", "wl_get_camera_position", "wl_get_camera_rotation",
+  "wl_get_screen_width", "wl_get_screen_height", "wl_get_ui_scale", "wl_editor_spawn_prop",
+  "wl_set_object_parent", "wl_get_object_parent", "wl_set_object_float_option",
+  "wl_get_object_float_option", "wl_set_object_integer_option", "wl_set_object_color_option",
+  "wl_make_color", "wl_editor_delete_object",
+}
+function unreal_adapter.check_api()
+  local missing = {}
+  for i = 1, #unreal_adapter.REQUIRED do
+    local n = unreal_adapter.REQUIRED[i]
+    if type(G(n)) ~= "function" then missing[#missing + 1] = n end
+  end
+  return missing
+end
 
 local function err(code, message) return nil, { code = code, message = message } end
 
@@ -84,10 +107,14 @@ end
 function unreal_adapter.read_points(names)
   local pts = {}
   for i = 1, #names do
-    local o = unreal_adapter.find(names[i])
+    local o, fe = unreal_adapter.find(names[i])
+    if fe then return err("engine_error", "wl_get_object('" .. tostring(names[i]) .. "'): " .. fe) end
     if not o then return err("invalid_points", "object '" .. tostring(names[i]) .. "' not found") end
-    local p = call("wl_get_object_position", o)
-    if not p then return err("invalid_points", "cannot read position of '" .. names[i] .. "'") end
+    local p, pe = call("wl_get_object_position", o)
+    if not p then
+      return err(pe and "engine_error" or "invalid_points",
+        "cannot read position of '" .. names[i] .. "'" .. (pe and (": " .. pe) or ""))
+    end
     pts[i] = { x = p.x, y = p.y, z = p.z }
   end
   return pts
@@ -144,7 +171,8 @@ end
 -- Returns { boxes = {...}, image = obj } or nil, err.
 function unreal_adapter.ensure_chain(prefix, n)
   local cfg = unreal_adapter.config
-  local layer = unreal_adapter.find(cfg.layer_name)
+  local layer, le = unreal_adapter.find(cfg.layer_name)
+  if le then return err("engine_error", "wl_get_object('" .. cfg.layer_name .. "'): " .. le) end
   if not layer then return err("missing_layer", "UI Layer '" .. cfg.layer_name .. "' not found") end
   local parent = layer
   local boxes = {}
@@ -223,6 +251,7 @@ end
 --       model = {...} (pivot, base, mode ...), color, image_options, verify
 function unreal_adapter.restore_image(opts)
   opts = opts or {}
+  if opts.api then unreal_adapter.set_api(opts.api) end
   local cfg = unreal_adapter.config
   local names = opts.boxes
   if not names then

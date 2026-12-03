@@ -154,11 +154,21 @@ function main.apply(result, adapter, opts)
   return adapter.apply_chain(result, opts)
 end
 
--- In-game convenience. opts = { point_names = {...}, projection = {...},
+-- In-game convenience. opts = { api = _G, point_names = {...}, projection = {...},
 --   prefix = "PRJ_", color = {r,g,b,a}, options = {...} }
 function main.run_in_game(opts)
   local adapter = require("unreal_adapter")
   opts = opts or {}
+  -- game functions of the CALLING Lua prop (pass api = _G when the bundle was
+  -- executed in another prop)
+  if opts.api then adapter.set_api(opts.api) end
+  local missing = adapter.check_api()
+  if #missing > 0 then
+    local list = ""
+    for i = 1, #missing do list = list .. (i > 1 and ", " or "") .. missing[i] end
+    return fail("input", { code = "missing_game_functions",
+      message = "not reachable from the bundle: " .. list .. " (call with api = _G)" })
+  end
   local points, pe = adapter.read_points(opts.point_names or { "point_001", "point_002", "point_003", "point_004" })
   if not points then return fail("input", pe) end
   local input = {

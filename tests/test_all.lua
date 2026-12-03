@@ -715,6 +715,29 @@ test("image restore: adapter on a hand-built hierarchy (fake engine)", function(
   unreal_adapter.set_api(nil)
 end)
 
+test("adapter: game functions from the caller (api = _G) and real error messages", function()
+  -- the bundle cannot see wl_*; the caller hands over its own table
+  local fake = cases.fake_engine()
+  local pts = { point_001 = { x = 400, y = -120, z = -60 }, point_002 = { x = 460, y = 90, z = -40 },
+                point_003 = { x = 430, y = 100, z = 80 }, point_004 = { x = 370, y = -110, z = 60 } }
+  for n, p in pairs(pts) do local o = fake.api.wl_editor_spawn_prop("Point", n); o.pos = p end
+  fake.api.wl_get_object_position = function(o) return o.pos end
+  fake.api.wl_get_camera_position = function() return { x = 0, y = 0, z = 0 } end
+  fake.api.wl_get_camera_rotation = function() return { x = 0, y = 0, z = 0 } end
+  unreal_adapter.set_api(nil)
+  local r0 = main.run_in_game({ projection = { type = "perspective", fov_deg = 90, near = 1 } })
+  check(r0.status == "error" and r0.code == "missing_game_functions", "missing functions reported, got " .. tostring(r0.code))
+  check(r0.message and r0.message:find("wl_get_object", 1, true) ~= nil, "message names the function")
+  local r1 = main.run_in_game({ api = fake.api, projection = { type = "perspective", fov_deg = 90, near = 1 } })
+  check(r1.status == "ok", "works with api = caller table: " .. tostring(r1.code) .. " " .. tostring(r1.message))
+  check(fake.objects["PRJ_IMG"] ~= nil, "chain applied")
+  -- an engine error is reported as such, not as "not found"
+  fake.api.wl_get_object = function() error("boom") end
+  local pts2, e = unreal_adapter.read_points({ "point_001" })
+  check(pts2 == nil and e.code == "engine_error" and e.message:find("boom", 1, true) ~= nil, "engine error surfaced")
+  unreal_adapter.set_api(nil)
+end)
+
 -- ------------------------------------------------------------ report
 print(string.format("\npassed %d, failed %d", passed, failed))
 for i = 1, #failures do print("  FAIL " .. failures[i]) end

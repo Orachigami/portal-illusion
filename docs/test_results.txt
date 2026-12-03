@@ -1,12 +1,8 @@
-# 2026-12-03 19:21 LuaJIT 2.1.1794386141 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/
+# 2026-12-03 21:34 LuaJIT 2.1.1794386141 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/
 ## tests/test_all.lua (default)
     (ranges over 200 cases: |offset| <= 1305 px, scale <= 10.80, |shear| <= 59.3 deg)
 
-passed 7002, failed 0
-
-## SEEDS=3000
-
-passed 26741, failed 0
+passed 7007, failed 0
 
 ## tests/sandbox_check.lua
 ok   tilted_inside      vertices 4  frames 2  vertex error 1.14e-13 px
