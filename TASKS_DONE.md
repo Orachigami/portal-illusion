@@ -39,3 +39,8 @@ Format: `- [x] <task>` (done) / `- [ ] <task>` (in progress or blocked, with a n
     sandbox check passed. `api = _G` is no longer needed (harmless if passed).
   - Retry: re-execute dist/game_bundle.lua, then run the same `WF.main.run_in_game{...}` call.
     If anything fails, also `print(WF.unreal_adapter.api_types())` and send the output.
+
+## 2026-12-03 22:39
+
+- [ ] Use UIRenderTarget prop instead of UIImage. Same properties except the color (leave default white). WidthOverride -> RenderWidth, HeightOverride -> RenderHeight. Keep the ReferenceCamera option untouched (do not use it). URL option no longer needed.
+- [ ] Set visibility to false when all points are behind the view.
