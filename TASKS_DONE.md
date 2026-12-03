@@ -60,4 +60,4 @@ Format: `- [x] <task>` (done) / `- [ ] <task>` (in progress or blocked, with a n
 
 ## 2026-12-03 23:32
 
-- [ ] (Not related to the repository topic) Images: before.png (before filtering), after.png (after), params.png (possible image alterations); screenshots from a 3D world, some parameters may affect distant objects more or less. What parameters maximize similarity? Answer in IMAGE_TASK.md
+- [x] (Not related to the repository topic) Images: before.png (before filtering), after.png (after), params.png (possible image alterations); screenshots from a 3D world, some parameters may affect distant objects more or less. What parameters maximize similarity? Answer in IMAGE_TASK.md — done: see IMAGE_TASK.md. Color Grading Saturation ~1.1, Gamma ~0.93, Contrast ~1.05, Gain ~0.94, everything else unchanged; the remaining difference is a slight softening (not motion blur), not a distance effect.
