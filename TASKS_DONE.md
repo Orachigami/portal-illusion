@@ -24,3 +24,7 @@ Format: `- [x] <task>` (done) / `- [ ] <task>` (in progress or blocked, with a n
     Tests 7007/0, bundle rebuilt, sandbox check passed.
   - Retry in Lua_001: `local r = WF.main.run_in_game{ api = _G, point_names = {...}, projection = {...}, prefix = "PRJ_" }`.
     If it still fails, the printed message now names the real cause.
+
+## 2026-12-03 21:47
+
+- [ ] I executed the code you suggested in the last task report. The result is task.png. Important info: any global lua context is shared among all scripts
