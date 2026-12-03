@@ -738,6 +738,28 @@ test("adapter: game functions from the caller (api = _G) and real error messages
   unreal_adapter.set_api(nil)
 end)
 
+test("adapter: game functions bound as callable objects (not Lua functions)", function()
+  -- in the game type(wl_get_object) is not "function" (C++ binding); emulate
+  -- that with callable tables
+  local fake = cases.fake_engine()
+  local pts = { point_001 = { x = 400, y = -120, z = -60 }, point_002 = { x = 460, y = 90, z = -40 },
+                point_003 = { x = 430, y = 100, z = 80 }, point_004 = { x = 370, y = -110, z = 60 } }
+  for n, p in pairs(pts) do local o = fake.api.wl_editor_spawn_prop("Point", n); o.pos = p end
+  fake.api.wl_get_object_position = function(o) return o.pos end
+  fake.api.wl_get_camera_position = function() return { x = 0, y = 0, z = 0 } end
+  fake.api.wl_get_camera_rotation = function() return { x = 0, y = 0, z = 0 } end
+  local wrapped = {}
+  for k, f in pairs(fake.api) do
+    wrapped[k] = setmetatable({}, { __call = function(_, ...) return f(...) end })
+  end
+  check(type(wrapped.wl_get_object) ~= "function", "emulated binding is not a Lua function")
+  local r = main.run_in_game({ api = wrapped, projection = { type = "perspective", fov_deg = 90, near = 1 } })
+  check(r.status == "ok", "callable objects accepted: " .. tostring(r.code) .. " " .. tostring(r.message))
+  check(fake.objects["PRJ_IMG"] ~= nil, "chain applied through callable objects")
+  check(unreal_adapter.api_types():find("wl_get_object=table", 1, true) ~= nil, "api_types diagnostic")
+  unreal_adapter.set_api(nil)
+end)
+
 -- ------------------------------------------------------------ report
 print(string.format("\npassed %d, failed %d", passed, failed))
 for i = 1, #failures do print("  FAIL " .. failures[i]) end

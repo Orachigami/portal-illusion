@@ -1509,20 +1509,40 @@ unreal_adapter.REQUIRED = {
   "wl_get_object_float_option", "wl_set_object_integer_option", "wl_set_object_color_option",
   "wl_make_color", "wl_editor_delete_object",
 }
+-- Game functions are bound from C++ and need not be Lua functions:
+-- type(wl_get_object) can be "userdata" (or a table) with a __call
+-- metamethod. They are callable all the same, so only nil, numbers,
+-- strings and booleans count as "not callable"; pcall reports the rest.
+local function is_callable(v)
+  local t = type(v)
+  return t == "function" or t == "userdata" or t == "table"
+end
+unreal_adapter.is_callable = is_callable
+
 function unreal_adapter.check_api()
   local missing = {}
   for i = 1, #unreal_adapter.REQUIRED do
     local n = unreal_adapter.REQUIRED[i]
-    if type(G(n)) ~= "function" then missing[#missing + 1] = n end
+    if not is_callable(G(n)) then missing[#missing + 1] = n end
   end
   return missing
+end
+
+-- Diagnostic: Lua type of every required game function, e.g. for print().
+function unreal_adapter.api_types()
+  local s = ""
+  for i = 1, #unreal_adapter.REQUIRED do
+    local n = unreal_adapter.REQUIRED[i]
+    s = s .. (i > 1 and ", " or "") .. n .. "=" .. type(G(n))
+  end
+  return s
 end
 
 local function err(code, message) return nil, { code = code, message = message } end
 
 local function call(name, ...)
   local f = G(name)
-  if type(f) ~= "function" then return nil, "missing game function " .. name end
+  if not is_callable(f) then return nil, "missing game function " .. name .. " (type " .. type(f) .. ")" end
   local ok, a = pcall(f, ...)
   if not ok then return nil, tostring(a) end
   return a

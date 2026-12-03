@@ -27,4 +27,15 @@ Format: `- [x] <task>` (done) / `- [ ] <task>` (in progress or blocked, with a n
 
 ## 2026-12-03 21:47
 
-- [ ] I executed the code you suggested in the last task report. The result is task.png. Important info: any global lua context is shared among all scripts
+- [x] I executed the code you suggested in the last task report. The result is task.png. Important info: any global lua context is shared among all scripts
+  - Answer: since globals are shared, my previous guess (different `_G` per prop) was wrong; `api = _G`
+    changes nothing. task.png shows that ALL 16 `wl_*` functions are reported missing, while task_001.png
+    showed `pcall(_G["wl_get_object"], "point_001")` working. So the functions exist but are not of Lua
+    type "function": they are C++ bindings (callable userdata/table with `__call`). The adapter checked
+    `type(f) ~= "function"` and rejected them — the same check caused the original "point_001 not found".
+  - Fix (src/unreal_adapter.lua): a game function is accepted if its type is function, userdata or table;
+    pcall reports anything that is not really callable. New `WF.unreal_adapter.api_types()` prints the
+    type of each function. Test with callable-object bindings added; tests 7011/0, bundle rebuilt,
+    sandbox check passed. `api = _G` is no longer needed (harmless if passed).
+  - Retry: re-execute dist/game_bundle.lua, then run the same `WF.main.run_in_game{...}` call.
+    If anything fails, also `print(WF.unreal_adapter.api_types())` and send the output.
