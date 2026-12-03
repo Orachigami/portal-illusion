@@ -1,1 +1,2 @@
 Now I want you to use UIRenderTarget prop instead of UIImage prop. Use the same properties except the color. Leave the color by default (white). WidthOverride becomes RenderWidth. HeightOverride becomes RenderHeight. There is one more option that must be kept untouched in script: ReferenceCamera option. Don't use it. URL option no longer needed too.
+Also set visibility to false when all points are behind the view
