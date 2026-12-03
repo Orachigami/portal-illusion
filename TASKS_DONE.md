@@ -57,3 +57,7 @@ Format: `- [x] <task>` (done) / `- [ ] <task>` (in progress or blocked, with a n
     (not behind) is reported as `not_visible` but not hidden — tell me if that case should hide too.
   - Tests 7026/0 (render target options, protected options, hide/show), bundle rebuilt, sandbox check passed.
     Not verified in the game.
+
+## 2026-12-03 23:32
+
+- [ ] (Not related to the repository topic) Images: before.png (before filtering), after.png (after), params.png (possible image alterations); screenshots from a 3D world, some parameters may affect distant objects more or less. What parameters maximize similarity? Answer in IMAGE_TASK.md
