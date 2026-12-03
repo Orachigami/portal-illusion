@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-140 -350 2100 1730" width="960" height="791" font-family="sans-serif">
+<rect x="-140" y="-350" width="2100" height="1730" fill="#fafafa"/>
+<rect x="0" y="0" width="1920" height="1080" fill="#ffffff" stroke="#000" stroke-width="4"/>
+<polygon points="0.000,440.000 440.000,0.000 960.000,0.000 1500.000,540.000 960.000,1080.000 440.000,1080.000 0.000,640.000 " fill="#e45756" fill-opacity="0.35" stroke="none"/>
+<polygon points="700.000,-260.000 1500.000,540.000 700.000,1340.000 -100.000,540.000 " fill="none" stroke="#1f77b4" stroke-width="6" stroke-dasharray="24 12"/>
+<text x="712" y="-212" font-size="44" fill="#1f77b4">frame 1</text>
+<polygon points="0.000,640.000 0.000,440.000 440.000,0.000 960.000,0.000 1500.000,540.000 960.000,1080.000 440.000,1080.000 " fill="none" stroke="#c00" stroke-width="3"/>
+<circle cx="0.000" cy="440.000" r="9" fill="#c00"/>
+<circle cx="440.000" cy="0.000" r="9" fill="#c00"/>
+<circle cx="960.000" cy="0.000" r="9" fill="#c00"/>
+<circle cx="1500.000" cy="540.000" r="9" fill="#c00"/>
+<circle cx="960.000" cy="1080.000" r="9" fill="#c00"/>
+<circle cx="440.000" cy="1080.000" r="9" fill="#c00"/>
+<circle cx="0.000" cy="640.000" r="9" fill="#c00"/>
+<text x="-120" y="-290" font-size="48">diamond_7 — 7 vertices, 1 frame(s), planes cut: left, bottom, top</text>
+</svg>

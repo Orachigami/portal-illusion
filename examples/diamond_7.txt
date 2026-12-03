@@ -1,0 +1,7 @@
+case diamond_7
+status ok
+vertices 7 (clipped 7), frames 1, points behind camera 0, planes cut: left, bottom, top
+polygon (px): (0.000, 440.000) (440.000, 0.000) (960.000, 0.000) (1500.000, 540.000) (960.000, 1080.000) (440.000, 1080.000) (0.000, 640.000)
+verification: max vertex distance 6.82e-13 px, area 1134800.000 vs 1134800.000 px^2
+frame 1 (relative):  XScale=0.589256  YScale=1.047566  XShear=0.000000  YShear=0.000000  RotationOffset=45.000000  XPositionOffset=-260.000000  YPositionOffset=0.000000
+content image (relative):  XScale=1.325825  YScale=1.325825  XShear=15.642246  YShear=15.642246  RotationOffset=-45.000000  XPositionOffset=312.000000  YPositionOffset=-175.500000

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-146 -196 2106 1316" width="960" height="600" font-family="sans-serif">
+<rect x="-146" y="-196" width="2106" height="1316" fill="#fafafa"/>
+<rect x="0" y="0" width="1920" height="1080" fill="#ffffff" stroke="#000" stroke-width="4"/>
+<polygon points="200.000,0.000 0.000,200.000 0.000,0.000 " fill="#e45756" fill-opacity="0.35" stroke="none"/>
+<polygon points="-2.828,202.828 -105.657,100.000 100.000,-105.657 202.828,-2.828 " fill="none" stroke="#1f77b4" stroke-width="6" stroke-dasharray="24 12"/>
+<text x="9" y="251" font-size="44" fill="#1f77b4">frame 1</text>
+<polygon points="0.000,200.000 0.000,0.000 200.000,0.000 " fill="none" stroke="#c00" stroke-width="3"/>
+<circle cx="200.000" cy="0.000" r="9" fill="#c00"/>
+<circle cx="0.000" cy="200.000" r="9" fill="#c00"/>
+<circle cx="0.000" cy="0.000" r="9" fill="#c00"/>
+<text x="-126" y="-136" font-size="48">corner_triangle — 3 vertices, 1 frame(s), planes cut: left, top</text>
+</svg>

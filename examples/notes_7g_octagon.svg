@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-285 -807 2572 2612" width="960" height="975" font-family="sans-serif">
+<rect x="-285" y="-807" width="2572" height="2612" fill="#fafafa"/>
+<rect x="0" y="0" width="1920" height="1080" fill="#ffffff" stroke="#000" stroke-width="4"/>
+<polygon points="1687.649,0.000 1920.000,356.288 1920.000,831.379 1585.385,1080.000 374.418,1080.000 0.000,738.344 0.000,265.185 260.847,0.000 " fill="#e45756" fill-opacity="0.35" stroke="none"/>
+<polygon points="2128.702,676.312 664.329,1764.350 -244.613,370.577 1219.760,-717.462 " fill="none" stroke="#1f77b4" stroke-width="6" stroke-dasharray="24 12"/>
+<text x="2141" y="724" font-size="44" fill="#1f77b4">frame 1</text>
+<polygon points="-245.271,514.535 938.546,-688.970 2246.820,504.828 1063.003,1708.333 " fill="none" stroke="#2ca02c" stroke-width="6" stroke-dasharray="24 12"/>
+<text x="-233" y="563" font-size="44" fill="#2ca02c">frame 2</text>
+<polygon points="0.000,738.344 0.000,265.185 260.847,0.000 1687.649,0.000 1920.000,356.288 1920.000,831.379 1585.385,1080.000 374.418,1080.000 " fill="none" stroke="#c00" stroke-width="3"/>
+<circle cx="1687.649" cy="0.000" r="9" fill="#c00"/>
+<circle cx="1920.000" cy="356.288" r="9" fill="#c00"/>
+<circle cx="1920.000" cy="831.379" r="9" fill="#c00"/>
+<circle cx="1585.385" cy="1080.000" r="9" fill="#c00"/>
+<circle cx="374.418" cy="1080.000" r="9" fill="#c00"/>
+<circle cx="0.000" cy="738.344" r="9" fill="#c00"/>
+<circle cx="0.000" cy="265.185" r="9" fill="#c00"/>
+<circle cx="260.847" cy="0.000" r="9" fill="#c00"/>
+<text x="-265" y="-747" font-size="48">notes_7g_octagon — 8 vertices, 2 frame(s), planes cut: left, right, bottom, top</text>
+</svg>

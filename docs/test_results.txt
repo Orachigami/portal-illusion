@@ -1,0 +1,23 @@
+# 2026-12-03 19:21 LuaJIT 2.1.1794386141 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/
+## tests/test_all.lua (default)
+    (ranges over 200 cases: |offset| <= 1305 px, scale <= 10.80, |shear| <= 59.3 deg)
+
+passed 7002, failed 0
+
+## SEEDS=3000
+
+passed 26741, failed 0
+
+## tests/sandbox_check.lua
+ok   tilted_inside      vertices 4  frames 2  vertex error 1.14e-13 px
+ok   diamond_8          vertices 8  frames 1  vertex error 2.27e-13 px
+ok   diamond_7          vertices 7  frames 1  vertex error 6.82e-13 px
+ok   corner_triangle    vertices 3  frames 1  vertex error 5.68e-14 px
+ok   near_plane_wall    vertices 6  frames 2  vertex error 6.82e-13 px
+ok   floor_behind_camera vertices 6  frames 2  vertex error 2.27e-13 px
+ok   orthographic       vertices 4  frames 1  vertex error 3.41e-13 px
+ok   covering_screen    vertices 4  frames 0  vertex error 0.00e+00 px
+ok   notes_7g_octagon   vertices 8  frames 2  vertex error 4.55e-13 px
+apply to fake engine: true, boxes 1, image parent ok true
+restore_image: parent scale 2 -> image scale 0.500
+sandbox check passed

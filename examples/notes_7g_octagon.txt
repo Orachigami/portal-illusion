@@ -1,0 +1,8 @@
+case notes_7g_octagon
+status ok
+vertices 8 (clipped 8), frames 2, points behind camera 0, planes cut: left, right, bottom, top
+polygon (px): (1687.649, 0.000) (1920.000, 356.288) (1920.000, 831.379) (1585.385, 1080.000) (374.418, 1080.000) (0.000, 738.344) (0.000, 265.185) (260.847, 0.000)
+verification: max vertex distance 4.55e-13 px, area 1892064.676 vs 1892064.676 px^2
+frame 1 (relative):  XScale=0.949733  YScale=1.539989  XShear=-1.751206  YShear=-1.751206  RotationOffset=145.138627  XPositionOffset=-17.955477  YPositionOffset=-16.555674
+frame 2 (relative):  XScale=0.899944  YScale=1.120513  XShear=8.464396  YShear=8.464396  RotationOffset=165.981585  XPositionOffset=-59.796952  YPositionOffset=-15.592955
+content image (relative):  XScale=0.844580  YScale=0.903416  XShear=-16.733981  YShear=-16.733981  RotationOffset=46.290425  XPositionOffset=-56.770406  YPositionOffset=-4.764504

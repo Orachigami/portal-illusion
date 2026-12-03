@@ -1,0 +1,8 @@
+case near_plane_wall
+status ok
+vertices 6 (clipped 6), frames 2, points behind camera 2, planes cut: left, right, bottom, top, near
+polygon (px): (1260.000, 1080.000) (480.000, 1080.000) (480.000, 0.000) (1260.000, 0.000) (1360.000, 300.000) (1360.000, 780.000)
+verification: max vertex distance 6.82e-13 px, area 920400.000 vs 920400.000 px^2
+frame 1 (relative):  XScale=0.458333  YScale=1.007407  XShear=0.000000  YShear=0.000000  RotationOffset=0.000000  XPositionOffset=-40.000000  YPositionOffset=0.000000
+frame 2 (relative):  XScale=1.087155  YScale=1.932720  XShear=-8.771260  YShear=-8.771260  RotationOffset=135.000000  XPositionOffset=-113.690586  YPositionOffset=0.000000
+content image (relative):  XScale=1.853950  YScale=0.617983  XShear=-15.642246  YShear=-15.642246  RotationOffset=-135.000000  XPositionOffset=-154.557932  YPositionOffset=-86.938836

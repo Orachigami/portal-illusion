@@ -1,0 +1,8 @@
+case floor_behind_camera
+status ok
+vertices 6 (clipped 6), frames 2, points behind camera 2, planes cut: left, right, bottom, near
+polygon (px): (1920.000, 738.142) (1920.000, 1080.000) (0.000, 1080.000) (0.000, 659.511) (745.472, 257.995) (997.070, 256.568)
+verification: max vertex distance 2.27e-13 px, area 1207857.112 vs 1207857.112 px^2
+frame 1 (relative):  XScale=0.772784  YScale=1.278237  XShear=-17.068885  YShear=-17.068885  RotationOffset=44.623899  XPositionOffset=-37.061513  YPositionOffset=351.988715
+frame 2 (relative):  XScale=0.572370  YScale=0.755024  XShear=-58.929758  YShear=31.180011  RotationOffset=0.000000  XPositionOffset=-262.678405  YPositionOffset=-190.262439
+content image (relative):  XScale=0.559722  YScale=2.305717  XShear=0.629586  YShear=0.629586  RotationOffset=-89.291595  XPositionOffset=-306.932497  YPositionOffset=-1.170708

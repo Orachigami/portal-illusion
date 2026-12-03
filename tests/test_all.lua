@@ -1,0 +1,721 @@
+-- Automated tests. Run from the project root:
+--   lua tests/test_all.lua            (Lua 5.3)   or   luajit tests/test_all.lua
+-- Optional: SEEDS=<n> environment variable for more random configurations.
+
+package.path = "src/?.lua;tests/?.lua;" .. package.path
+
+local vector = require("vector")
+local matrix = require("matrix")
+local polygon = require("polygon")
+local polygon_clip = require("polygon_clip")
+local projection = require("projection")
+local parallelogram = require("parallelogram")
+local frame_solver = require("frame_solver")
+local main = require("main")
+local unreal_adapter = require("unreal_adapter")
+local cases = require("cases")
+
+local abs = math.abs
+local VW, VH = 1920, 1080
+local CORNER_TOL = 0.5   -- px (agreed tolerance for frame corners)
+local EDGE_TOL = 2.0     -- px (agreed tolerance for rendered edges)
+
+-- ------------------------------------------------------------ mini framework
+local passed, failed, current = 0, 0, ""
+local failures = {}
+local function check(cond, msg)
+  if cond then passed = passed + 1
+  else
+    failed = failed + 1
+    failures[#failures + 1] = current .. ": " .. tostring(msg)
+  end
+end
+local function near(a, b, tol, msg)
+  check(abs(a - b) <= tol, string.format("%s (got %.9g, want %.9g, tol %.3g)", msg or "near", a, b, tol))
+end
+local function test(name, fn)
+  current = name
+  local ok, e = pcall(fn)
+  if not ok then failed = failed + 1; failures[#failures + 1] = name .. ": ERROR " .. tostring(e) end
+end
+
+local rng = cases.rng
+
+local function solve_case(c, extra)
+  local opts = c.options or {}
+  if extra then for k, v in pairs(extra) do opts[k] = v end end
+  return main.solve({ points = c.points, camera = c.camera, projection = c.projection,
+                      viewport = { width = VW, height = VH }, options = opts })
+end
+
+-- pixel-sampling comparison of the reference polygon against the engine
+-- emulation of the solved chain (missing = in polygon, not shown; extra = shown, not in polygon)
+local function raster_compare(result, step)
+  step = step or 8
+  local poly = result.polygon
+  local params = {}
+  for i = 1, #result.frames do params[i] = result.frames[i].params end
+  local abs_list = frame_solver.chain_absolute(params, result.model)
+  local frame_hs = {}
+  for i = 1, #abs_list do
+    frame_hs[i] = polygon.halfplanes(frame_solver.rect_corners(abs_list[i], result.model.base))
+  end
+  local ref_hs = polygon.halfplanes(poly)
+  local missing, extra, samples = 0, 0, 0
+  local function dmin(hs, x, y)
+    local m = math.huge
+    for k = 1, #hs do
+      local h = hs[k]
+      local d = h.nx * x + h.ny * y + h.c
+      if d < m then m = d end
+    end
+    return m
+  end
+  local y = step / 2
+  while y < VH do
+    local x = step / 2
+    while x < VW do
+      samples = samples + 1
+      local dref = dmin(ref_hs, x, y)
+      local shown = true
+      for i = 1, #frame_hs do
+        if dmin(frame_hs[i], x, y) < 0 then shown = false; break end
+      end
+      local band = abs(dref) <= 1e-6
+      if not band then
+        if dref > 0 and not shown then missing = missing + 1 end
+        if dref < 0 and shown then extra = extra + 1 end
+      end
+      x = x + step
+    end
+    y = y + step
+  end
+  return missing, extra, samples
+end
+
+-- ======================================================== 10.1 projection
+
+test("projection: point matches pinhole formula", function()
+  local cam = { position = { x = 0, y = 0, z = 0 }, rotation = { pitch = 0, yaw = 0, roll = 0 } }
+  local pr = { type = "perspective", fov_deg = 90, near = 1 }
+  local p = projection.project_point({ x = 100, y = 50, z = 25 }, cam, pr, { width = VW, height = VH })
+  -- view: x(right)=50, y(up)=25, depth=100; kx=1, ky=16/9
+  near(p.x, (50 / 100 + 1) / 2 * VW, 1e-9, "sx")
+  near(p.y, (1 - 25 * (16 / 9) / 100) / 2 * VH, 1e-9, "sy")
+  local q = projection.project_point({ x = 100, y = 0, z = 0 }, cam, pr, { width = VW, height = VH })
+  near(q.x, 960, 1e-9, "center x"); near(q.y, 540, 1e-9, "center y")
+end)
+
+test("projection: camera rotation (yaw 90 looks along +Y, pitch up)", function()
+  local b = projection.camera_basis({ position = { x = 0, y = 0, z = 0 }, rotation = { pitch = 0, yaw = 90, roll = 0 } })
+  near(b.f.y, 1, 1e-12, "forward y"); near(b.r.x, -1, 1e-12, "right = -X")
+  local b2 = projection.camera_basis({ position = { x = 0, y = 0, z = 0 }, rotation = { pitch = 30, yaw = 0, roll = 0 } })
+  near(b2.f.z, 0.5, 1e-12, "pitch up"); near(b2.u.x, -0.5, 1e-12, "up tilts back")
+  local b3 = projection.camera_basis({ position = { x = 0, y = 0, z = 0 }, forward = { x = 1, y = 0, z = 0 } })
+  near(b3.r.y, 1, 1e-12, "forward/up basis right"); near(b3.u.z, 1, 1e-12, "forward/up basis up")
+end)
+
+test("projection: random configurations give finite in-viewport convex polygons", function()
+  local r = rng(12345)
+  local n = tonumber(os.getenv and os.getenv("SEEDS") or nil) or 300
+  local ok_count, counts = 0, {}
+  for i = 1, n do
+    local c = cases.random_case(r)
+    local res = projection.project_rect(c.points, c.camera, c.projection, { width = VW, height = VH })
+    if res then
+      ok_count = ok_count + 1
+      local poly = res.polygon
+      counts[#poly] = (counts[#poly] or 0) + 1
+      check(polygon.is_finite(poly), "finite #" .. i)
+      check(polygon.is_convex(poly), "convex #" .. i)
+      for k = 1, #poly do
+        local p = poly[k]
+        check(p.x >= 0 and p.x <= VW and p.y >= 0 and p.y <= VH,
+          string.format("inside viewport #%d (%.6f, %.6f)", i, p.x, p.y))
+      end
+    end
+  end
+  check(ok_count > n * 0.5, "most random cases visible: " .. ok_count .. "/" .. n)
+  local seen = 0
+  for k, _ in pairs(counts) do seen = seen + 1 end
+  check(seen >= 4, "several distinct vertex counts seen: " .. seen)
+end)
+
+test("projection: viewport clipping creates exact edge intersections", function()
+  -- rectangle in the plane x = 100 (depth), spanning beyond the left screen edge
+  local cam = { position = { x = 0, y = 0, z = 0 }, rotation = { pitch = 0, yaw = 0, roll = 0 } }
+  local pr = { type = "perspective", fov_deg = 90, near = 1 }
+  local pts = { { x = 100, y = -150, z = 20 }, { x = 100, y = 30, z = 20 }, { x = 100, y = 30, z = -20 }, { x = 100, y = -150, z = -20 } }
+  local res = projection.project_rect(pts, cam, pr, { width = VW, height = VH })
+  check(res ~= nil, "visible")
+  local poly = res.polygon
+  check(#poly == 4, "4 vertices after the left cut, got " .. #poly)
+  local on_left = 0
+  for i = 1, #poly do if poly[i].x == 0 then on_left = on_left + 1 end end
+  check(on_left == 2, "two vertices exactly on x = 0")
+  -- the cut vertices are on the projected rectangle edges y = const
+  local yt = (1 - 20 * (16 / 9) / 100) / 2 * VH
+  local yb = (1 + 20 * (16 / 9) / 100) / 2 * VH
+  for i = 1, #poly do
+    if poly[i].x == 0 then
+      check(abs(poly[i].y - yt) < 1e-6 or abs(poly[i].y - yb) < 1e-6, "cut vertex on the edge line")
+    end
+  end
+end)
+
+test("projection: vertex counts 3..8 are produced", function()
+  local wanted = { 3, 4, 5, 6, 7, 8 }
+  local all = cases.count_cases()
+  for _, n in ipairs(wanted) do
+    local c = all[n]
+    check(c ~= nil, "case for " .. n .. " exists")
+    if c then
+      local res, e = projection.project_rect(c.points, c.camera, c.projection, { width = VW, height = VH })
+      check(res ~= nil, "visible for " .. n .. (e and (": " .. e.message) or ""))
+      if res then check(#res.polygon == n, "want " .. n .. " vertices, got " .. #res.polygon) end
+    end
+  end
+end)
+
+test("projection: near plane clipping without unstable division", function()
+  local c = cases.near_plane_case()
+  local res, e = projection.project_rect(c.points, c.camera, c.projection, { width = VW, height = VH })
+  check(res ~= nil, "visible " .. (e and e.message or ""))
+  check(res.behind_camera >= 1, "at least one point behind the camera")
+  local has_near = false
+  for i = 1, #res.active_planes do if res.active_planes[i] == "near" then has_near = true end end
+  check(has_near, "near plane active")
+  check(polygon.is_finite(res.polygon) and polygon.is_convex(res.polygon), "finite convex")
+  -- points extremely close to the near plane on both sides
+  for _, eps in ipairs({ 1e-9, 1e-6, 1e-3 }) do
+    local cam = { position = { x = 0, y = 0, z = 0 }, rotation = { pitch = 0, yaw = 0, roll = 0 } }
+    local pr = { type = "perspective", fov_deg = 90, near = 10 }
+    local pts = { { x = 10 - eps, y = -5, z = -5 }, { x = 10 - eps, y = 5, z = -5 }, { x = 200, y = 5, z = 5 }, { x = 200, y = -5, z = 5 } }
+    local rr = projection.project_rect(pts, cam, pr, { width = VW, height = VH })
+    check(rr ~= nil and polygon.is_finite(rr.polygon), "finite at eps " .. eps)
+  end
+end)
+
+test("projection: orthographic keeps parallel edges parallel", function()
+  local cam = { position = { x = 0, y = 0, z = 0 }, rotation = { pitch = 10, yaw = 20, roll = 5 } }
+  local pr = { type = "orthographic", width = 400 }
+  local pts = { { x = 200, y = -50, z = -30 }, { x = 230, y = 60, z = -20 }, { x = 220, y = 70, z = 40 }, { x = 190, y = -40, z = 30 } }
+  local res = projection.project_rect(pts, cam, pr, { width = VW, height = VH })
+  check(res ~= nil and #res.polygon == 4, "4 vertices")
+  local p = res.polygon
+  local e1, e3 = vector.sub2(p[2], p[1]), vector.sub2(p[3], p[4])
+  near(vector.cross2(e1, e3) / (vector.len2(e1) * vector.len2(e3)), 0, 1e-9, "opposite edges parallel")
+  -- explicit mapping check
+  local q = projection.project_point({ x = 50, y = 100, z = 0 }, { position = { x = 0, y = 0, z = 0 }, rotation = { pitch = 0, yaw = 0, roll = 0 } }, pr, { width = VW, height = VH })
+  near(q.x, (100 / 200 + 1) / 2 * VW, 1e-9, "ortho x")
+end)
+
+test("projection: far plane clipping", function()
+  local cam = { position = { x = 0, y = 0, z = 0 }, rotation = { pitch = 0, yaw = 0, roll = 0 } }
+  local pr = { type = "perspective", fov_deg = 90, near = 1, far = 500 }
+  local pts = { { x = 100, y = -10, z = -10 }, { x = 100, y = 10, z = -10 }, { x = 1000, y = 10, z = -10 }, { x = 1000, y = -10, z = -10 } }
+  local res = projection.project_rect(pts, cam, pr, { width = VW, height = VH })
+  check(res ~= nil, "visible")
+  local has_far = false
+  for i = 1, #res.active_planes do if res.active_planes[i] == "far" then has_far = true end end
+  check(has_far, "far plane active")
+  -- far edge projects to depth 500: x = 960 +- 10/500*960
+  local xs = {}
+  for i = 1, #res.polygon do xs[#xs + 1] = res.polygon[i].x end
+  table.sort(xs)
+  near(xs[1], 960 - 10 / 100 * 960, 1e-6, "near-left x")
+end)
+
+test("projection: bow-tie input order is repaired", function()
+  local cam = { position = { x = 0, y = 0, z = 0 }, rotation = { pitch = 0, yaw = 0, roll = 0 } }
+  local pr = { type = "perspective", fov_deg = 90, near = 1 }
+  local pts = { { x = 100, y = -10, z = 10 }, { x = 100, y = 10, z = 10 }, { x = 100, y = -10, z = -10 }, { x = 100, y = 10, z = -10 } }
+  local res = projection.project_rect(pts, cam, pr, { width = VW, height = VH })
+  check(res ~= nil and #res.polygon == 4 and polygon.is_convex(res.polygon), "convex quad")
+  near(polygon.area(res.polygon), (0.2 * 960) * (0.2 * (16 / 9) * 540) * 4 / 4 * 1, 1e-6, "area")
+end)
+
+-- ======================================================== error handling (9)
+
+test("errors: invalid input is reported, never NaN", function()
+  local cam = { position = { x = 0, y = 0, z = 0 }, rotation = { pitch = 0, yaw = 0, roll = 0 } }
+  local pr = { type = "perspective", fov_deg = 90, near = 1 }
+  local good = { { x = 100, y = -10, z = 10 }, { x = 100, y = 10, z = 10 }, { x = 100, y = 10, z = -10 }, { x = 100, y = -10, z = -10 } }
+  local function code(points, camera, proj, vp)
+    local r = main.solve({ points = points, camera = camera, projection = proj, viewport = vp or { width = VW, height = VH } })
+    return r.status == "error" and r.code or "ok"
+  end
+  local nanp = { { x = 0 / 0, y = 0, z = 0 }, good[2], good[3], good[4] }
+  check(code(nanp, cam, pr) == "invalid_points", "NaN point")
+  check(code({ good[1], good[2], good[3] }, cam, pr) == "invalid_points", "3 points")
+  check(code({ good[1], good[1], good[3], good[4] }, cam, pr) == "invalid_points", "duplicate point")
+  check(code({ good[1], good[2], good[3], { x = 150, y = -10, z = -10 } }, cam, pr) == "invalid_points", "non-planar")
+  check(code(good, cam, { type = "perspective", fov_deg = 0 }) == "invalid_camera", "fov 0")
+  check(code(good, cam, { type = "perspective", fov_deg = 90, near = -1 }) == "invalid_camera", "near < 0")
+  check(code(good, cam, { type = "perspective", fov_deg = 90, near = 5, far = 2 }) == "invalid_camera", "far < near")
+  check(code(good, cam, { type = "fisheye" }) == "invalid_camera", "unknown type")
+  check(code(good, { position = { x = 0, y = 0, z = 0 } }, pr) == "invalid_camera", "no orientation")
+  check(code(good, { position = { x = 0, y = 0, z = 0 }, forward = { x = 0, y = 0, z = 1 } }, pr) == "invalid_camera", "up parallel forward")
+  check(code(good, cam, pr, { width = 0, height = 10 }) == "invalid_viewport", "zero viewport")
+  -- all points behind the camera
+  local behind = { { x = -100, y = -10, z = 10 }, { x = -100, y = 10, z = 10 }, { x = -100, y = 10, z = -10 }, { x = -100, y = -10, z = -10 } }
+  check(code(behind, cam, pr) == "not_visible", "behind camera")
+  -- edge-on rectangle (plane contains the camera)
+  local edge_on = { { x = 100, y = -10, z = 0 }, { x = 100, y = 10, z = 0 }, { x = 200, y = 10, z = 0 }, { x = 200, y = -10, z = 0 } }
+  check(code(edge_on, cam, pr) == "degenerate_polygon", "edge-on -> degenerate")
+  -- outside the frustum sideways
+  local side = { { x = 100, y = 500, z = 10 }, { x = 100, y = 600, z = 10 }, { x = 100, y = 600, z = -10 }, { x = 100, y = 500, z = -10 } }
+  check(code(side, cam, pr) == "not_visible", "outside frustum")
+end)
+
+test("errors: singular matrices and invalid scales", function()
+  local inv, e = matrix.affine_inverse(matrix.affine(1, 2, 2, 4, 0, 0))
+  check(inv == nil and e == "singular_matrix", "singular detected")
+  local inv2, e2 = matrix.affine_inverse(matrix.affine(0 / 0, 0, 0, 1, 0, 0))
+  check(inv2 == nil and e2 == "invalid_matrix", "NaN matrix detected")
+  local model = frame_solver.make_model({ width = VW, height = VH })
+  local p, pe = frame_solver.params_from_local(matrix.affine(1, 0, 0, -1, 0, 0), model)
+  check(p == nil and pe.code == "mirrored_matrix", "mirror rejected")
+  local p2, pe2 = frame_solver.params_from_local(matrix.affine(1e-7, 0, 0, 1e-7, 0, 0), model)
+  check(p2 == nil and pe2.code == "invalid_scale", "tiny scale rejected")
+  local sm = frame_solver.make_model({ width = VW, height = VH, mode = "shear", max_shear_deg = 30 })
+  local p3, pe3 = frame_solver.params_from_local(matrix.affine(1, 5, 0, 1, 0, 0), sm)
+  check(p3 == nil and pe3.code == "invalid_shear", "shear limit")
+  local ok = main.validate_result({ status = "ok", frames = { { params = { XScale = 0 / 0 } } }, image = {} })
+  check(not ok, "NaN result is not applied")
+  local zero = polygon.normalize({ { x = 1, y = 1 }, { x = 1, y = 1 }, { x = 5, y = 5 } })
+  check(zero == nil, "zero-length edges collapse to degenerate")
+end)
+
+-- ======================================================== 10.2 geometry
+
+test("geometry: decomposition parallelograms contain the polygon, tight sides on edges", function()
+  local r = rng(777)
+  for i = 1, 200 do
+    local poly = cases.random_convex(r, 3 + (i % 8))
+    local pars = parallelogram.decompose(poly, { margin = 3 })
+    check(pars ~= nil, "decompose #" .. i)
+    if pars then
+      local covered = {}
+      for k = 1, #pars do
+        check(polygon.max_outside(poly, pars[k].corners) <= 1e-7, "contains #" .. i)
+        for _, e in ipairs(pars[k].edges) do covered[e] = true end
+      end
+      for e = 1, #poly do check(covered[e], "edge " .. e .. " covered #" .. i) end
+      local ns = #parallelogram.strips(poly)
+      check(#pars >= math.floor((ns + 1) / 2) and #pars <= ns, "ceil(strips/2) <= frames <= strips #" .. i)
+      -- intersection == polygon
+      local region = { { x = -1e5, y = -1e5 }, { x = 1e5, y = -1e5 }, { x = 1e5, y = 1e5 }, { x = -1e5, y = 1e5 } }
+      for k = 1, #pars do region = polygon_clip.clip_halfplanes(region, parallelogram.halfplanes(pars[k])) end
+      local rp = polygon.normalize(region)
+      check(rp and polygon.mutual_distance(poly, rp) < 1e-6, "intersection equals polygon #" .. i)
+    end
+  end
+end)
+
+test("geometry: parallel opposite edges share one strip", function()
+  local rect = { { x = 100, y = 100 }, { x = 500, y = 100 }, { x = 500, y = 300 }, { x = 100, y = 300 } }
+  local strips = parallelogram.strips(rect)
+  check(#strips == 2, "rectangle -> 2 strips, got " .. #strips)
+  local pars = parallelogram.decompose(rect)
+  check(#pars == 1, "rectangle -> 1 frame")
+  local hexagon = {}
+  for k = 0, 5 do hexagon[#hexagon + 1] = { x = 960 + 300 * math.cos(k * math.pi / 3), y = 540 + 300 * math.sin(k * math.pi / 3) } end
+  check(#parallelogram.decompose(hexagon) == 2, "regular hexagon -> 3 strips -> 2 frames")
+end)
+
+test("geometry: viewport border edges need no frame", function()
+  local poly = { { x = 0, y = 0 }, { x = 1920, y = 0 }, { x = 1920, y = 700 }, { x = 0, y = 900 } }
+  local pars = parallelogram.decompose(poly, { skip_border = { width = VW, height = VH } })
+  check(#pars == 1, "only the slanted edge needs a frame, got " .. #pars)
+  local full = { { x = 0, y = 0 }, { x = 1920, y = 0 }, { x = 1920, y = 1080 }, { x = 0, y = 1080 } }
+  check(#parallelogram.decompose(full, { skip_border = { width = VW, height = VH } }) == 0, "full screen -> 0 frames")
+end)
+
+test("geometry: nearly parallel edges get separate frames", function()
+  -- thin trapezoid: top and bottom edges differ by 0.5 deg
+  local poly = polygon.normalize({ { x = 100, y = 500 }, { x = 1800, y = 500 }, { x = 1800, y = 515 }, { x = 100, y = 530 } })
+  local pars = parallelogram.decompose(poly)
+  check(pars ~= nil, "decomposes")
+  for k = 1, #pars do check(pars[k].sin >= parallelogram.PAIR_MIN_SIN, "no flat pair") end
+end)
+
+test("geometry: pairing modes", function()
+  local oct = {}
+  for k = 0, 7 do oct[#oct + 1] = { x = 960 + 400 * math.cos(k * math.pi / 4 + 0.1), y = 540 + 400 * math.sin(k * math.pi / 4 + 0.1) } end
+  local best = parallelogram.decompose(oct, { pairing = "best" })
+  local adj = parallelogram.decompose(oct, { pairing = "adjacent" })
+  check(#best == 2 and #adj == 2, "octagon: 4 strips -> 2 frames")
+  check(best[1].sin > 0.99 and best[2].sin > 0.99, "best pairing uses perpendicular strips")
+  check(adj[1].sin < 0.75, "adjacent pairing uses 45-degree strips")
+end)
+
+-- ======================================================== 10.3 transformations
+
+test("transform: compose/decompose round trip (all modes)", function()
+  local r = rng(4242)
+  for _, mode in ipairs({ "auto", "shear", "rotation", "optimal" }) do
+    local model = frame_solver.make_model({ width = VW, height = VH, mode = mode })
+    for i = 1, 300 do
+      local th = r() * 2 * math.pi
+      local s1, s2 = 0.05 + 3 * r(), 0.05 + 3 * r()
+      local a = (r() - 0.5) * 2
+      local c, s = math.cos(th), math.sin(th)
+      local A = matrix.affine(c * s1, c * a * s2 - s * s2, s * s1, s * a * s2 + c * s2, (r() - 0.5) * 3000, (r() - 0.5) * 3000)
+      local p = frame_solver.params_from_local(A, model)
+      if p then
+        local B = frame_solver.local_from_params(p, model)
+        check(matrix.affine_max_diff(A, B) < 1e-6, mode .. " round trip #" .. i)
+        if mode == "shear" then check(p.RotationOffset == 0, "shear mode uses no rotation") end
+        if mode == "rotation" then check(p.YShear == 0, "rotation mode uses no YShear") end
+      else
+        check(mode == "shear", mode .. " must always decompose a positive matrix #" .. i)
+      end
+    end
+  end
+end)
+
+test("transform: UMG order Scale -> Shear -> Rotation -> Translation about the pivot", function()
+  local model = frame_solver.make_model({ width = 200, height = 100 })
+  -- pure translation moves the rect
+  local G = frame_solver.local_from_params({ XScale = 1, YScale = 1, XShear = 0, YShear = 0, RotationOffset = 0, XPositionOffset = 30, YPositionOffset = -10 }, model)
+  near(G.tx, 30, 1e-12, "tx"); near(G.ty, -10, 1e-12, "ty")
+  -- scale keeps the pivot (center) fixed
+  local S = frame_solver.local_from_params({ XScale = 0.5, YScale = 2, XShear = 0, YShear = 0, RotationOffset = 0, XPositionOffset = 0, YPositionOffset = 0 }, model)
+  local c = matrix.affine_apply(S, { x = 100, y = 50 })
+  near(c.x, 100, 1e-12, "pivot x fixed"); near(c.y, 50, 1e-12, "pivot y fixed")
+  -- XShear 45 deg: bottom edge shifts right by its height relative to the top (after scale)
+  local H = frame_solver.local_from_params({ XScale = 1, YScale = 2, XShear = 45, YShear = 0, RotationOffset = 0, XPositionOffset = 0, YPositionOffset = 0 }, model)
+  local tl, bl = matrix.affine_apply(H, { x = 0, y = 0 }), matrix.affine_apply(H, { x = 0, y = 100 })
+  near(bl.x - tl.x, 200, 1e-9, "shear applied after scale: dx = tan45 * (YScale*h)")
+  -- rotation 90: +x maps to +y (clockwise on screen)
+  local R = frame_solver.local_from_params({ XScale = 1, YScale = 1, XShear = 0, YShear = 0, RotationOffset = 90, XPositionOffset = 0, YPositionOffset = 0 }, model)
+  local d = matrix.affine_apply_linear(R, { x = 1, y = 0 })
+  near(d.x, 0, 1e-12, "rot x"); near(d.y, 1, 1e-12, "rot y")
+end)
+
+test("transform: relative chain reproduces absolute targets; absolute-as-local fails", function()
+  local r = rng(99)
+  local worst, naive_worst = 0, 0
+  for i = 1, 100 do
+    local poly = cases.random_convex(r, 5 + (i % 6))
+    local pars = parallelogram.decompose(poly, { margin = 4 })
+    local model = frame_solver.make_model({ width = VW, height = VH })
+    local sol, e = frame_solver.solve(pars, model)
+    check(sol ~= nil, "solve #" .. i .. (e and (": " .. e.message) or ""))
+    if sol then
+      local params, naive = {}, {}
+      for k = 1, #sol.frames do
+        params[k] = sol.frames[k].params
+        local root_inv = matrix.affine_identity()
+        naive[k] = frame_solver.params_from_local(matrix.affine_mul(root_inv, sol.frames[k].target), model)
+      end
+      local chain = frame_solver.chain_absolute(params, model)
+      for k = 1, #chain do
+        local c1 = frame_solver.rect_corners(chain[k], model.base)
+        for q = 1, 4 do
+          local dd = vector.dist2(c1[q], pars[k].corners[q])
+          if dd > worst then worst = dd end
+        end
+      end
+      if #pars >= 2 and naive[2] then
+        local nchain = frame_solver.chain_absolute(naive, model)
+        local c2 = frame_solver.rect_corners(nchain[2], model.base)
+        local dd = vector.dist2(c2[1], pars[2].corners[1])
+        if dd > naive_worst then naive_worst = dd end
+      end
+      -- content layer renders as a plain full-viewport layer
+      local all = {}
+      for k = 1, #params do all[k] = params[k] end
+      all[#all + 1] = sol.image.params
+      local ic = frame_solver.chain_absolute(all, model)
+      local corners = frame_solver.rect_corners(ic[#ic], model.image_base)
+      near(corners[1].x, 0, 1e-4, "image TL x"); near(corners[3].y, VH, 1e-4, "image BR y")
+    end
+  end
+  check(worst <= 1e-6, string.format("relative chain corner error %.3g px", worst))
+  check(naive_worst > 1, string.format("absolute params applied as local are wrong (%.3g px)", naive_worst))
+end)
+
+test("transform: non-identity root (UI scale) and custom pivot/base", function()
+  local r = rng(5)
+  local poly = cases.random_convex(r, 7)
+  local pars = parallelogram.decompose(poly)
+  for _, cfg in ipairs({
+    { root = matrix.affine_scale(1.5, 1.5) },
+    { pivot = { x = 0, y = 0 } },
+    { base = { x = 0, y = 0, w = 100, h = 100 } },
+    { mode = "rotation", pivot = { x = 0.25, y = 0.75 } },
+  }) do
+    cfg.width, cfg.height = VW, VH
+    local model = frame_solver.make_model(cfg)
+    local sol, e = frame_solver.solve(pars, model)
+    check(sol ~= nil and sol.max_corner_error < 1e-6, "custom model solves " .. (e and e.message or ""))
+  end
+end)
+
+-- ======================================================== end to end (10.2 / 10.4 emulated)
+
+test("end to end: random cases, frame intersection == polygon (vertex + pixel check)", function()
+  local r = rng(2024)
+  local n = tonumber(os.getenv and os.getenv("SEEDS") or nil) or 150
+  local solved, max_frames, worst_vertex = 0, 0, 0
+  local total_missing, total_extra = 0, 0
+  for i = 1, n do
+    local c = cases.random_case(r)
+    local res = solve_case(c)
+    if res.status == "ok" then
+      solved = solved + 1
+      if res.frame_count > max_frames then max_frames = res.frame_count end
+      if res.verification.max_vertex_distance > worst_vertex then worst_vertex = res.verification.max_vertex_distance end
+      local ns = res.diagnostics.strips
+      check(res.frame_count >= math.floor((ns + 1) / 2) and res.frame_count <= ns, "frame count automatic #" .. i)
+      if i % 5 == 0 then
+        local miss, extra = raster_compare(res, 16)
+        total_missing, total_extra = total_missing + miss, total_extra + extra
+      end
+    else
+      check(res.code == "not_visible" or res.code == "degenerate_polygon", "only visibility failures allowed #" .. i .. ": " .. res.code .. " " .. res.message)
+    end
+  end
+  check(solved > n * 0.5, "solved " .. solved .. "/" .. n)
+  check(worst_vertex <= CORNER_TOL * 1e-3, string.format("vertex error %.3g px", worst_vertex))
+  check(total_missing == 0, "missing pixels: " .. total_missing)
+  check(total_extra == 0, "extra pixels: " .. total_extra)
+end)
+
+test("end to end: special cases (screen crossing, near plane, orthographic, 8-gon)", function()
+  local list = cases.named_cases()
+  for _, c in ipairs(list) do
+    local res = solve_case(c)
+    check(res.status == "ok", c.name .. ": " .. tostring(res.code) .. " " .. tostring(res.message))
+    if res.status == "ok" then
+      local miss, extra = raster_compare(res, 4)
+      check(miss == 0 and extra == 0, string.format("%s: missing %d extra %d", c.name, miss, extra))
+      check(res.verification.max_vertex_distance <= 1e-4, c.name .. " vertex distance")
+      if c.near_edge_x then
+        local on = 0
+        for _, p in ipairs(res.polygon) do if math.abs(p.x - c.near_edge_x) < 1e-6 then on = on + 1 end end
+        check(on == 2, c.name .. ": near-plane edge at x = " .. c.near_edge_x)
+      end
+      if c.reference then
+        -- regression against the live-session vertices recorded in NOTES.md
+        local worst = 0
+        for _, rv in ipairs(c.reference) do
+          local best = math.huge
+          for _, p in ipairs(res.polygon) do best = math.min(best, vector.dist2(p, { x = rv[1], y = rv[2] })) end
+          worst = math.max(worst, best)
+        end
+        check(worst <= CORNER_TOL, string.format("%s: max distance to NOTES vertices %.3f px", c.name, worst))
+      end
+      if c.expect_vertices then
+        check(res.vertex_count == c.expect_vertices, string.format("%s: %d vertices, want %d", c.name, res.vertex_count, c.expect_vertices))
+      end
+    end
+  end
+end)
+
+test("end to end: frame options stay in a sane range", function()
+  local r = rng(31337)
+  local max_off, max_scale, max_shear = 0, 0, 0
+  for i = 1, 200 do
+    local res = solve_case(cases.random_case(r))
+    if res.status == "ok" then
+      for k = 1, #res.frames do
+        local p = res.frames[k].params
+        max_off = math.max(max_off, abs(p.XPositionOffset), abs(p.YPositionOffset))
+        max_scale = math.max(max_scale, p.XScale, p.YScale)
+        max_shear = math.max(max_shear, abs(p.XShear), abs(p.YShear))
+      end
+    end
+  end
+  check(max_shear < 89, string.format("max shear %.2f deg", max_shear))
+  print(string.format("    (ranges over 200 cases: |offset| <= %.0f px, scale <= %.2f, |shear| <= %.1f deg)", max_off, max_scale, max_shear))
+end)
+
+-- ======================================================== adapter (fake engine)
+
+test("adapter: applies chain with parents, options and read-back (fake engine)", function()
+  local fake = cases.fake_engine()
+  unreal_adapter.set_api(fake.api)
+  local res = solve_case(cases.named_cases()[1])
+  check(res.status == "ok", "solved")
+  local ok, chain = main.apply(res, unreal_adapter, { prefix = "T_" })
+  check(ok, "applied " .. (type(chain) == "table" and tostring(chain.message) or ""))
+  for i = 1, res.frame_count do
+    local o = fake.objects["T_" .. i]
+    check(o ~= nil, "box " .. i .. " exists")
+    if o then
+      check(o.prop == "UIVerticalBox", "box prop type")
+      local want_parent = (i == 1) and fake.objects["UI Layer"] or fake.objects["T_" .. (i - 1)]
+      check(o.parent == want_parent, "box " .. i .. " parent")
+      near(o.float.XScale, res.frames[i].params.XScale, 1e-12, "XScale written")
+      near(o.float.RotationOffset, res.frames[i].params.RotationOffset, 1e-12, "RotationOffset written")
+    end
+  end
+  local img = fake.objects["T_IMG"]
+  check(img and img.parent == fake.objects["T_" .. res.frame_count], "image under the deepest box")
+  -- engine emulation from the fake's stored options reproduces the polygon
+  local params = {}
+  for i = 1, res.frame_count do params[i] = fake.objects["T_" .. i].float end
+  local abs_list = frame_solver.chain_absolute(params, res.model)
+  local region = { { x = 0, y = 0 }, { x = VW, y = 0 }, { x = VW, y = VH }, { x = 0, y = VH } }
+  for i = 1, #abs_list do region = polygon_clip.clip_halfplanes(region, polygon.halfplanes(frame_solver.rect_corners(abs_list[i], res.model.base))) end
+  check(polygon.mutual_distance(polygon.normalize(region), res.polygon) < 1e-4, "stored options reproduce the polygon")
+  -- shorter chain removes surplus boxes
+  local res2 = solve_case(cases.named_cases()[2])
+  if res2.frame_count < res.frame_count then
+    main.apply(res2, unreal_adapter, { prefix = "T_" })
+    check(fake.objects["T_" .. (res2.frame_count + 1)] == nil, "surplus box removed")
+  end
+  -- invalid result is never written
+  local before = fake.writes
+  local bad = { status = "ok", frames = { { params = { XScale = 0 / 0, YScale = 1, XShear = 0, YShear = 0, RotationOffset = 0, XPositionOffset = 0, YPositionOffset = 0 } } }, image = res.image }
+  local ok3 = main.apply(bad, unreal_adapter, { prefix = "T_" })
+  check(not ok3 and fake.writes == before, "no writes for an invalid result")
+  -- spawn quota is reported
+  fake.quota = 0
+  unreal_adapter.remove_chain("T_")
+  local ok4, e4 = main.apply(res, unreal_adapter, { prefix = "T_" })
+  check(not ok4 and e4.code == "spawn_quota", "spawn quota reported")
+  unreal_adapter.set_api(nil)
+end)
+
+-- ======================================================== content image restore
+
+local function P(t)
+  local p = { XScale = 1, YScale = 1, XShear = 0, YShear = 0, RotationOffset = 0, XPositionOffset = 0, YPositionOffset = 0 }
+  for k, v in pairs(t or {}) do p[k] = v end
+  return p
+end
+
+local function image_abs(parents, img_params, model)
+  local all = {}
+  for i = 1, #parents do all[i] = parents[i] end
+  all[#all + 1] = img_params
+  local ch = frame_solver.chain_absolute(all, model)
+  return ch[#ch]
+end
+
+test("image restore: parent scale 2 -> image scale 0.5 (user example)", function()
+  local r = main.restore_image({ P({ XScale = 2, YScale = 2 }) }, { width = VW, height = VH })
+  check(r.status == "ok", "solved")
+  local p = r.image.params
+  near(p.XScale, 0.5, 1e-12, "XScale"); near(p.YScale, 0.5, 1e-12, "YScale")
+  near(p.XShear, 0, 1e-9, "XShear"); near(p.RotationOffset, 0, 1e-9, "rotation")
+  near(p.XPositionOffset, 0, 1e-9, "x offset"); near(p.YPositionOffset, 0, 1e-9, "y offset")
+end)
+
+test("image restore: single-option parents invert as expected", function()
+  local m = { width = VW, height = VH }
+  local r = main.restore_image({ P({ RotationOffset = 30 }) }, m)
+  near(r.image.params.RotationOffset, -30, 1e-9, "rotation 30 -> -30")
+  near(r.image.params.XScale, 1, 1e-12, "no scale")
+  near(r.image.params.XShear, 0, 1e-9, "no shear")
+  r = main.restore_image({ P({ XScale = 4, YScale = 0.25 }) }, m)
+  near(r.image.params.XScale, 0.25, 1e-12, "XScale 4 -> 0.25"); near(r.image.params.YScale, 4, 1e-12, "YScale 0.25 -> 4")
+  r = main.restore_image({ P({ XPositionOffset = 100, YPositionOffset = -40 }) }, m)
+  near(r.image.params.XPositionOffset, -100, 1e-9, "offset 100 -> -100"); near(r.image.params.YPositionOffset, 40, 1e-9, "offset")
+  -- offset under a scaled parent: NOT simply -offset; the parent scale applies to it
+  r = main.restore_image({ P({ XScale = 2, YScale = 2, XPositionOffset = 100 }) }, m)
+  near(r.image.params.XPositionOffset, -50, 1e-9, "offset 100 with scale 2 -> -50 in the parent's units")
+end)
+
+test("image restore: mixed chains render the image unchanged; per-option inversion does not", function()
+  local r = rng(8080)
+  local model = frame_solver.make_model({ width = VW, height = VH })
+  local naive_worst = 0
+  for i = 1, 200 do
+    local parents = {}
+    for k = 1, 1 + (i % 4) do
+      parents[k] = P({ XScale = 0.3 + 2 * r(), YScale = 0.3 + 2 * r(), XShear = (r() - 0.5) * 80, YShear = (r() - 0.5) * 80,
+                       RotationOffset = (r() - 0.5) * 360, XPositionOffset = (r() - 0.5) * 800, YPositionOffset = (r() - 0.5) * 800 })
+    end
+    local res = main.restore_image(parents, { width = VW, height = VH })
+    if res.status == "ok" then
+      local A = image_abs(parents, res.image.params, model)
+      check(matrix.affine_max_diff(A, matrix.affine_identity()) < 1e-6, "image absolute == identity #" .. i)
+      -- naive: invert every option of every parent and add them up
+      local nv = P({ XScale = 1, YScale = 1 })
+      for k = 1, #parents do
+        local q = parents[k]
+        nv.XScale, nv.YScale = nv.XScale / q.XScale, nv.YScale / q.YScale
+        nv.XShear, nv.YShear = nv.XShear - q.XShear, nv.YShear - q.YShear
+        nv.RotationOffset = nv.RotationOffset - q.RotationOffset
+        nv.XPositionOffset, nv.YPositionOffset = nv.XPositionOffset - q.XPositionOffset, nv.YPositionOffset - q.YPositionOffset
+      end
+      local An = image_abs(parents, nv, model)
+      local c = frame_solver.rect_corners(An, model.base)
+      local d = math.max(vector.dist2(c[1], { x = 0, y = 0 }), vector.dist2(c[3], { x = VW, y = VH }))
+      if d > naive_worst then naive_worst = d end
+    else
+      check(res.code == "invalid_shear" or res.code == "invalid_scale", "only range errors allowed: " .. tostring(res.code))
+    end
+  end
+  check(naive_worst > 10, string.format("per-option inversion misplaces the image (worst %.0f px)", naive_worst))
+end)
+
+test("image restore: fragment of the original image is shown in place", function()
+  -- every screen pixel inside the visible region samples the image at the same pixel
+  for _, c in ipairs(cases.named_cases()) do
+    local res = solve_case(c)
+    if res.status == "ok" then
+      local params = {}
+      for i = 1, #res.frames do params[i] = res.frames[i].params end
+      local A = image_abs(params, res.image.params, res.model)
+      local inv = matrix.affine_inverse(A)
+      for k = 1, #res.polygon do
+        local uv = matrix.affine_apply(inv, res.polygon[k])
+        check(vector.dist2(uv, res.polygon[k]) < 1e-6, c.name .. ": image pixel == screen pixel at vertex " .. k)
+      end
+    end
+  end
+end)
+
+test("image restore: image_rect places the original image in a sub-rectangle", function()
+  local rect = { x = 200, y = 100, w = 800, h = 450 }
+  local res = main.solve({ points = cases.named_cases()[1].points, camera = cases.named_cases()[1].camera,
+    projection = cases.named_cases()[1].projection, viewport = { width = VW, height = VH },
+    options = { model = { image_rect = rect } } })
+  check(res.status == "ok", "solved")
+  local params = {}
+  for i = 1, #res.frames do params[i] = res.frames[i].params end
+  local A = image_abs(params, res.image.params, res.model)
+  local cs = frame_solver.rect_corners(A, res.model.image_base)
+  near(cs[1].x, 200, 1e-6, "TL x"); near(cs[1].y, 100, 1e-6, "TL y")
+  near(cs[3].x, 1000, 1e-6, "BR x"); near(cs[3].y, 550, 1e-6, "BR y")
+end)
+
+test("image restore: adapter on a hand-built hierarchy (fake engine)", function()
+  local fake = cases.fake_engine()
+  unreal_adapter.set_api(fake.api)
+  local layer = fake.objects["UI Layer"]
+  local a = fake.api.wl_editor_spawn_prop("UIVerticalBox", "Box A")
+  local b = fake.api.wl_editor_spawn_prop("UIVerticalBox", "Box B")
+  fake.api.wl_set_object_parent(a, layer); fake.api.wl_set_object_parent(b, a)
+  local pa = P({ XScale = 2, YScale = 2, RotationOffset = 20, XPositionOffset = 50 })
+  local pb = P({ XScale = 0.7, YScale = 1.3, XShear = 15, YPositionOffset = -30 })
+  for k, v in pairs(pa) do a.float[k] = v end
+  for k, v in pairs(pb) do b.float[k] = v end
+  local ok, res = unreal_adapter.restore_image({ boxes = { "Box A", "Box B" }, image = "Picture",
+    image_options = { string = { Image = "my_texture" } } })
+  check(ok, "restored " .. (type(res) == "table" and tostring(res.message) or ""))
+  local img = fake.objects["Picture"]
+  check(img and img.parent == b, "image under the deepest box")
+  check(img and img.string and img.string.Image == "my_texture", "extra image option written")
+  check(img and next(img.color) == nil, "no tint when image_options are given")
+  local model = frame_solver.make_model({ width = VW, height = VH })
+  local A = image_abs({ pa, pb }, img.float, model)
+  check(matrix.affine_max_diff(A, matrix.affine_identity()) < 1e-6, "image renders unchanged")
+  -- prefix form on a solved chain
+  local r2 = solve_case(cases.named_cases()[1])
+  main.apply(r2, unreal_adapter, { prefix = "Q_" })
+  local ok2, res2 = unreal_adapter.restore_image({ prefix = "Q_" })
+  check(ok2 and math.abs(res2.params.XScale - r2.image.params.XScale) < 1e-9, "prefix form matches main.solve")
+  unreal_adapter.set_api(nil)
+end)
+
+-- ------------------------------------------------------------ report
+print(string.format("\npassed %d, failed %d", passed, failed))
+for i = 1, #failures do print("  FAIL " .. failures[i]) end
+if failed > 0 then os.exit(1) end

@@ -1,0 +1,6 @@
+case covering_screen
+status ok
+vertices 4 (clipped 4), frames 0, points behind camera 0, planes cut: left, right, bottom, top
+polygon (px): (0.000, 1080.000) (0.000, 0.000) (1920.000, 0.000) (1920.000, 1080.000)
+verification: max vertex distance 0 px, area 2073600.000 vs 2073600.000 px^2
+content image (relative):  XScale=1.000000  YScale=1.000000  XShear=0.000000  YShear=0.000000  RotationOffset=0.000000  XPositionOffset=0.000000  YPositionOffset=0.000000
