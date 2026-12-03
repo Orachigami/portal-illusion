@@ -179,6 +179,15 @@ function cases.fake_engine()
   function api.wl_set_object_integer_option(o, k, v) o.int[k] = v; fake.writes = fake.writes + 1 end
   function api.wl_set_object_float_option(o, k, v) o.float[k] = v; fake.writes = fake.writes + 1 end
   function api.wl_get_object_float_option(o, k) return o.float[k] end
+  function api.wl_set_object_visibility(o, v, recursive)
+    local function set(x)
+      x.visible = v
+      if recursive then
+        for _, c in pairs(objects) do if c.parent == x then set(c) end end
+      end
+    end
+    set(o)
+  end
   function api.wl_set_object_string_option(o, k, v) o.string = o.string or {}; o.string[k] = v; fake.writes = fake.writes + 1 end
   function api.wl_set_object_bool_option(o, k, v) o.bool = o.bool or {}; o.bool[k] = v; fake.writes = fake.writes + 1 end
   function api.wl_set_object_color_option(o, k, v) o.color[k] = v; fake.writes = fake.writes + 1 end

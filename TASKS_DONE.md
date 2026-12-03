@@ -42,5 +42,18 @@ Format: `- [x] <task>` (done) / `- [ ] <task>` (in progress or blocked, with a n
 
 ## 2026-12-03 22:39
 
-- [ ] Use UIRenderTarget prop instead of UIImage. Same properties except the color (leave default white). WidthOverride -> RenderWidth, HeightOverride -> RenderHeight. Keep the ReferenceCamera option untouched (do not use it). URL option no longer needed.
-- [ ] Set visibility to false when all points are behind the view.
+- [x] Use UIRenderTarget prop instead of UIImage. Same properties except the color (leave default white). WidthOverride -> RenderWidth, HeightOverride -> RenderHeight. Keep the ReferenceCamera option untouched (do not use it). URL option no longer needed.
+  - Done (src/unreal_adapter.lua): content layer `PRJ_IMG` is spawned as `UIRenderTarget`; same 7 transform
+    options + alignment; `RenderWidth`/`RenderHeight` written as integers (rounded) instead of
+    `WidthOverride`/`HeightOverride`; color is never written unless `color` is passed explicitly (default red
+    tint removed); `ReferenceCamera` and `URL` are protected — never written, even if passed in `image_options`.
+  - Note: an existing `PRJ_IMG` that is still a UIImage is reused by name. Delete it once
+    (`WF.unreal_adapter.remove_chain("PRJ_")`) so the next run spawns a UIRenderTarget.
+- [x] Set visibility to false when all points are behind the view.
+  - Done (src/main.lua, src/projection.lua, src/unreal_adapter.lua): when every point is behind the camera,
+    `run_in_game` returns `not_visible` with `behind_camera = 4`, calls
+    `wl_set_object_visibility(PRJ_1, false, true)` (recursive: boxes + render target) and sets `result.hidden = true`.
+    The next successful apply makes the chain visible again. A rectangle that is merely off to the side
+    (not behind) is reported as `not_visible` but not hidden — tell me if that case should hide too.
+  - Tests 7026/0 (render target options, protected options, hide/show), bundle rebuilt, sandbox check passed.
+    Not verified in the game.

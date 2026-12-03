@@ -848,8 +848,10 @@ function projection.project_rect(points, camera, proj, viewport)
 
   local clipped = polygon_clip.clip_homogeneous(clip, planes)
   if #clipped == 0 then
-    return err("not_visible", "rectangle is outside the view volume" ..
+    local _, e = err("not_visible", "rectangle is outside the view volume" ..
       (behind == 4 and " (all points behind the camera)" or ""))
+    e.behind_camera = behind
+    return nil, e
   end
 
   local screen = {}
@@ -1457,7 +1459,7 @@ __mods['unreal_adapter'] = function()
 -- with unreal_adapter.set_api(fake).
 --
 -- Chain built under the UI Layer prop:
---   UI Layer -> <prefix>1 (UIVerticalBox) -> <prefix>2 -> ... -> <prefix>N -> <prefix>IMG (UIImage)
+--   UI Layer -> <prefix>1 (UIVerticalBox) -> <prefix>2 -> ... -> <prefix>N -> <prefix>IMG (UIRenderTarget)
 -- Boxes clip their children (verified live); the image is the only painted layer.
 --
 -- Spawn quota: the game returns nil after ~3 fresh wl_editor_spawn_prop calls per
@@ -1473,12 +1475,14 @@ local unreal_adapter = {}
 unreal_adapter.config = {
   layer_name = "UI Layer",
   box_prop = "UIVerticalBox",
-  image_prop = "UIImage",
+  image_prop = "UIRenderTarget",   -- deepest content layer
   -- alignment integers: 0 Left/Top, 1 Center, 2 Right/Bottom, 3 Fill (verified live)
   box_alignment = 3,
   image_alignment = 3,
-  set_image_size = true,      -- WidthOverride / HeightOverride on the image
-  color = { r = 1, g = 0, b = 0, a = 1 },
+  set_image_size = true,      -- RenderWidth / RenderHeight (integers) on the render target
+  -- options this script never writes, even if passed in image_options
+  -- (ReferenceCamera is set up by hand in the game; URL is no longer used)
+  protected_options = { ReferenceCamera = true, URL = true },
   option_map = {              -- solver name -> prop option name
     XScale = "XScale", YScale = "YScale", XShear = "XShear", YShear = "YShear",
     RotationOffset = "RotationOffset",
@@ -1507,7 +1511,7 @@ unreal_adapter.REQUIRED = {
   "wl_get_screen_width", "wl_get_screen_height", "wl_get_ui_scale", "wl_editor_spawn_prop",
   "wl_set_object_parent", "wl_get_object_parent", "wl_set_object_float_option",
   "wl_get_object_float_option", "wl_set_object_integer_option", "wl_set_object_color_option",
-  "wl_make_color", "wl_editor_delete_object",
+  "wl_make_color", "wl_editor_delete_object", "wl_set_object_visibility",
 }
 -- Game functions are bound from C++ and need not be Lua functions:
 -- type(wl_get_object) can be "userdata" (or a table) with a __call
@@ -1688,29 +1692,50 @@ function unreal_adapter.apply_chain(result, opts)
   local ok, we = write(chain.image, result.image.params)
   if not ok then we.message = prefix .. "IMG: " .. we.message; return false, we end
   if cfg.set_image_size then
-    call("wl_set_object_float_option", chain.image, "WidthOverride", result.image.width)
-    call("wl_set_object_float_option", chain.image, "HeightOverride", result.image.height)
+    unreal_adapter.set_render_size(chain.image, result.image.width, result.image.height)
   end
   unreal_adapter.style_image(chain.image, opts)
+  unreal_adapter.set_chain_visible(prefix, true)
   return true, chain
 end
 
--- Color and any extra image options (e.g. the texture), so the restored
--- image can be a real picture instead of a flat color.
+-- RenderWidth / RenderHeight are integer options of UIRenderTarget.
+function unreal_adapter.set_render_size(obj, w, h)
+  call("wl_set_object_integer_option", obj, "RenderWidth", math.floor(w + 0.5))
+  call("wl_set_object_integer_option", obj, "RenderHeight", math.floor(h + 0.5))
+end
+
+-- Shows or hides the whole chain (first box and everything under it).
+-- Returns true if a chain object was found.
+function unreal_adapter.set_chain_visible(prefix, visible)
+  prefix = prefix or "PRJ_"
+  local root = unreal_adapter.find(prefix .. "1") or unreal_adapter.find(prefix .. "IMG")
+  if not root then return false end
+  call("wl_set_object_visibility", root, visible, true)
+  return true
+end
+
+-- Extra content-layer options. The color is left at its default (white)
+-- unless opts.color is given. Protected options (ReferenceCamera, URL) are
+-- never written.
 -- opts.image_options = { float = {...}, integer = {...}, string = {...}, bool = {...} }
--- The default red tint is applied only when neither color nor image_options is given.
 function unreal_adapter.style_image(img, opts)
   opts = opts or {}
   local c = opts.color
-  if c == nil and opts.image_options == nil then c = unreal_adapter.config.color end
   local mk = G("wl_make_color")
   if c and mk then call("wl_set_object_color_option", img, "Color", mk(c.r, c.g, c.b, c.a)) end
   local extra = opts.image_options
   if extra then
-    for k, v in pairs(extra.float or {}) do call("wl_set_object_float_option", img, k, v) end
-    for k, v in pairs(extra.integer or {}) do call("wl_set_object_integer_option", img, k, v) end
-    for k, v in pairs(extra.string or {}) do call("wl_set_object_string_option", img, k, v) end
-    for k, v in pairs(extra.bool or {}) do call("wl_set_object_bool_option", img, k, v) end
+    local protected = unreal_adapter.config.protected_options
+    local function each(t, setter)
+      for k, v in pairs(t or {}) do
+        if not protected[k] then call(setter, img, k, v) end
+      end
+    end
+    each(extra.float, "wl_set_object_float_option")
+    each(extra.integer, "wl_set_object_integer_option")
+    each(extra.string, "wl_set_object_string_option")
+    each(extra.bool, "wl_set_object_bool_option")
   end
 end
 
@@ -1761,8 +1786,7 @@ function unreal_adapter.restore_image(opts)
   local ok, we = write(img, res.params)
   if not ok then return false, we end
   if cfg.set_image_size then
-    call("wl_set_object_float_option", img, "WidthOverride", res.width)
-    call("wl_set_object_float_option", img, "HeightOverride", res.height)
+    unreal_adapter.set_render_size(img, res.width, res.height)
   end
   unreal_adapter.style_image(img, opts)
   return true, res
@@ -1810,7 +1834,8 @@ local main = {}
 main.VERIFY_TOL = 1e-3 -- px, frame intersection vs reference polygon
 
 local function fail(stage, e)
-  return { status = "error", stage = stage, code = e and e.code or "unknown", message = e and e.message or "" }
+  return { status = "error", stage = stage, code = e and e.code or "unknown", message = e and e.message or "",
+           behind_camera = e and e.behind_camera }
 end
 
 local function viewport_rect(vw, vh)
@@ -1974,7 +1999,13 @@ function main.run_in_game(opts)
   if input.options.model == nil then input.options.model = {} end
   if input.options.model.root == nil then input.options.model.root = adapter.root_transform() end
   local result = main.solve(input)
-  if result.status ~= "ok" then return result end
+  if result.status ~= "ok" then
+    -- all points behind the view: hide the chain instead of leaving a stale picture
+    if result.code == "not_visible" and result.behind_camera == #points then
+      result.hidden = adapter.set_chain_visible(opts.prefix or "PRJ_", false)
+    end
+    return result
+  end
   local ok, ae = main.apply(result, adapter, opts)
   if not ok then return fail("apply", ae) end
   return result

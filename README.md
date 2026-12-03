@@ -150,13 +150,15 @@ back, and stops on the first mismatch.
    }
    print(r.status, r.code, r.message, r.vertex_count, r.frame_count)
    ```
-   This builds `UI Layer → PRJ_1 … PRJ_N (UIVerticalBox) → PRJ_IMG (UIImage)`, writes and verifies the 7 options
+   This builds `UI Layer → PRJ_1 … PRJ_N (UIVerticalBox) → PRJ_IMG (UIRenderTarget)`, writes and verifies the 7 options
    on each box, and colors the image. Surplus boxes from a longer earlier chain are deleted.
    `WF.unreal_adapter.remove_chain("PRJ_")` cleans up.
    If the result is `missing_game_functions`, the bundle cannot reach the `wl_*` functions
    from where it was executed; pass `api = _G` from the calling prop. `WF.unreal_adapter.check_api()`
    lists what is missing, `print(WF.unreal_adapter.api_types())` prints the Lua type of each.
    Game functions are C++ bindings: their `type()` may be `userdata`/`table`, not `function`. Engine errors come back as `engine_error` with the original message.
+   **Visibility:** if all points are behind the camera, `run_in_game` returns `not_visible` and hides the chain
+   (`wl_set_object_visibility(PRJ_1, false, true)`, `result.hidden = true`). The next successful apply shows it again.
 3. **Spawn quota:** the game spawns only about 3 new props per executed chunk. If the result is
    `spawn_quota`, run the same call again; existing boxes are reused.
 4. Pure geometry without the UI: `WF.main.solve{points=…, camera=…, projection=…, viewport=…}`.
@@ -190,16 +192,17 @@ Usage:
     image_options = { string = { Image = "..." } } }   -- or { prefix = "PRJ_" }
   ```
   This reads the boxes' options, computes the inverse, then writes and checks the image's 7 options.
-  It also sets `WidthOverride`/`HeightOverride` and any extra image options, such as the texture.
-  The option names depend on the UIImage prop. The red tint is applied only when no `color` and no
-  `image_options` are given.
+  It also sets `RenderWidth`/`RenderHeight` (integers) and any extra options from `image_options`.
+  The content layer is a **UIRenderTarget**. Its color is left at the default (white) unless `color` is given.
+  `ReferenceCamera` and `URL` are never written, even if they are passed in `image_options`:
+  `ReferenceCamera` is set up by hand in the game.
 - Pure math: `main.restore_image({ {XScale=2, YScale=2}, ... }, { width=1920, height=1080 })`.
 - `options.model.image_rect = {x, y, w, h}` places the original image in a part of the screen instead of the full viewport.
 
 ## What is verified, and what still needs the live game
 
 Verified offline, 2026-12-02, LuaJIT 2.1 (see `docs/test_results.txt`):
-- 7,011 checks pass by default, and 26,741 pass with `SEEDS=3000`.
+- 7,026 checks pass by default, and 26,741 pass with `SEEDS=3000`.
 - Projection: matches the pinhole formula, finite and in-viewport on random scenes, exact edge intersections,
   vertex counts 3/4/5/6/7/8, near plane (including points 1e-9 from it), far plane, orthographic, bow-tie input.
 - The session-7g scene from `NOTES.md` reproduces the 8 recorded live vertices to within 0.1 px.

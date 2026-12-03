@@ -760,6 +760,57 @@ test("adapter: game functions bound as callable objects (not Lua functions)", fu
   unreal_adapter.set_api(nil)
 end)
 
+local function fake_with_points(pts)
+  local fake = cases.fake_engine()
+  for n, p in pairs(pts) do local o = fake.api.wl_editor_spawn_prop("Point", n); o.pos = p end
+  fake.api.wl_get_object_position = function(o) return o.pos end
+  fake.api.wl_get_camera_position = function() return { x = 0, y = 0, z = 0 } end
+  fake.api.wl_get_camera_rotation = function() return { x = 0, y = 0, z = 0 } end
+  return fake
+end
+
+test("adapter: content layer is a UIRenderTarget with RenderWidth/RenderHeight, default color", function()
+  local fake = fake_with_points({ point_001 = { x = 400, y = -120, z = -60 }, point_002 = { x = 460, y = 90, z = -40 },
+                                  point_003 = { x = 430, y = 100, z = 80 }, point_004 = { x = 370, y = -110, z = 60 } })
+  local r = main.run_in_game({ api = fake.api, projection = { type = "perspective", fov_deg = 90, near = 1 },
+    image_options = { string = { ReferenceCamera = "X", URL = "http://x", Tag = "kept" } } })
+  check(r.status == "ok", "solved: " .. tostring(r.code))
+  local img = fake.objects["PRJ_IMG"]
+  check(img and img.prop == "UIRenderTarget", "content prop is UIRenderTarget")
+  check(img and img.int.RenderWidth == 1920 and img.int.RenderHeight == 1080, "RenderWidth/RenderHeight integers")
+  check(img and img.float.WidthOverride == nil and img.float.HeightOverride == nil, "no WidthOverride/HeightOverride")
+  check(img and next(img.color) == nil, "color not written (default white)")
+  check(img and img.string and img.string.ReferenceCamera == nil and img.string.URL == nil, "ReferenceCamera/URL untouched")
+  check(img and img.string and img.string.Tag == "kept", "other extra options still written")
+  near(img.float.XScale, r.image.params.XScale, 1e-12, "inverse transform written")
+  unreal_adapter.set_api(nil)
+end)
+
+test("adapter: chain hidden when all points are behind the view, shown again later", function()
+  local front = { point_001 = { x = 400, y = -120, z = -60 }, point_002 = { x = 460, y = 90, z = -40 },
+                  point_003 = { x = 430, y = 100, z = 80 }, point_004 = { x = 370, y = -110, z = 60 } }
+  local fake = fake_with_points(front)
+  local proj = { type = "perspective", fov_deg = 90, near = 1 }
+  local r1 = main.run_in_game({ api = fake.api, projection = proj })
+  check(r1.status == "ok", "first apply ok")
+  check(fake.objects["PRJ_1"].visible == true and fake.objects["PRJ_IMG"].visible == true, "visible after apply")
+  -- move every point behind the camera
+  for n, p in pairs(front) do fake.objects[n].pos = { x = -p.x, y = p.y, z = p.z } end
+  local r2 = main.run_in_game({ api = fake.api, projection = proj })
+  check(r2.status == "error" and r2.code == "not_visible" and r2.behind_camera == 4, "not_visible with 4 behind")
+  check(r2.hidden == true, "result says hidden")
+  check(fake.objects["PRJ_1"].visible == false and fake.objects["PRJ_IMG"].visible == false, "chain hidden recursively")
+  -- only partly behind: not hidden by this rule
+  for n, p in pairs(front) do fake.objects[n].pos = p end
+  local r3 = main.run_in_game({ api = fake.api, projection = proj })
+  check(r3.status == "ok" and fake.objects["PRJ_1"].visible == true and fake.objects["PRJ_IMG"].visible == true, "shown again")
+  -- off to the side (not behind): reported, chain not hidden
+  for n, p in pairs(front) do fake.objects[n].pos = { x = p.x, y = p.y + 5000, z = p.z } end
+  local r4 = main.run_in_game({ api = fake.api, projection = proj })
+  check(r4.code == "not_visible" and r4.hidden == nil and fake.objects["PRJ_1"].visible == true, "outside frustum sideways is not 'behind'")
+  unreal_adapter.set_api(nil)
+end)
+
 -- ------------------------------------------------------------ report
 print(string.format("\npassed %d, failed %d", passed, failed))
 for i = 1, #failures do print("  FAIL " .. failures[i]) end

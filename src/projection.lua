@@ -284,8 +284,10 @@ function projection.project_rect(points, camera, proj, viewport)
 
   local clipped = polygon_clip.clip_homogeneous(clip, planes)
   if #clipped == 0 then
-    return err("not_visible", "rectangle is outside the view volume" ..
+    local _, e = err("not_visible", "rectangle is outside the view volume" ..
       (behind == 4 and " (all points behind the camera)" or ""))
+    e.behind_camera = behind
+    return nil, e
   end
 
   local screen = {}

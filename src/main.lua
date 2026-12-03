@@ -18,7 +18,8 @@ local main = {}
 main.VERIFY_TOL = 1e-3 -- px, frame intersection vs reference polygon
 
 local function fail(stage, e)
-  return { status = "error", stage = stage, code = e and e.code or "unknown", message = e and e.message or "" }
+  return { status = "error", stage = stage, code = e and e.code or "unknown", message = e and e.message or "",
+           behind_camera = e and e.behind_camera }
 end
 
 local function viewport_rect(vw, vh)
@@ -182,7 +183,13 @@ function main.run_in_game(opts)
   if input.options.model == nil then input.options.model = {} end
   if input.options.model.root == nil then input.options.model.root = adapter.root_transform() end
   local result = main.solve(input)
-  if result.status ~= "ok" then return result end
+  if result.status ~= "ok" then
+    -- all points behind the view: hide the chain instead of leaving a stale picture
+    if result.code == "not_visible" and result.behind_camera == #points then
+      result.hidden = adapter.set_chain_visible(opts.prefix or "PRJ_", false)
+    end
+    return result
+  end
   local ok, ae = main.apply(result, adapter, opts)
   if not ok then return fail("apply", ae) end
   return result
