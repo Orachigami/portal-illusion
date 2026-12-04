@@ -1,5 +1,5 @@
 -- Loads dist/game_bundle.lua with the functions that the Wild Life sandbox
--- lacks removed (measured list in NOTES.md section 3), then solves a scene and
+-- lacks removed (list measured live in the game), then solves a scene and
 -- applies it to a fake engine. Run from the project root after building:
 --   lua tests/sandbox_check.lua
 

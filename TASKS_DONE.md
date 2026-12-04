@@ -64,9 +64,61 @@ Format: `- [x] <task>` (done) / `- [ ] <task>` (in progress or blocked, with a n
 
 ## 2026-12-04 16:32
 
-- [ ] 1. Fix the case when the plane partially goes behind the camera (look very close to one corner with the other 3 points behind the view): the cut becomes a triangle that does not fill the rest of the screen.
-- [ ] 2. Upscale the solution to N >= 3 points (5, 6, ...). Estimate the complexity against the current implementation; if similar, implement. Reuse existing objects: create the needed UI Vertical Boxes or remove the ones no longer needed.
-- [ ] 3. Check whether deleting UI Layer leaves it unrestored with the boxes. Search/create a UI layer with a more unique name like "Portal UI Layer". For several portals use wl_get_object_below to search only inside a unique parent, or pass the UI Layer object name to run_in_game.
-- [ ] 4. Portal visibility (player behind a wall looking towards the portal): raytracing towards the points vs a trigger zone to hide/unhide. Give an opinion.
-- [ ] 5. README "Not verified yet: the real render (TASK 10.4)" is out of date (tested live, works with FOV 90). NOTES.md is no longer needed, so remove the mentions of it from README.
-- [ ] 6. Initialize RenderWidth and RenderHeight with the screen size when the UIRenderTarget is created.
+- [x] 1. Fix the case when the plane partially goes behind the camera (look very close to one corner with the other 3 points behind the view): the cut becomes a triangle that does not fill the rest of the screen.
+  - Cause: the near clip plane was 10 cm (the UE default). The portal is a UI cut-out, not renderer geometry,
+    so everything in front of the eye must count. When the camera is closer than ~10 cm to the portal plane,
+    the 10 cm plane cut off most of the visible part, which left the small triangle.
+  - Fix (src/projection.lua, src/main.lua): the default near plane is now 0.01 cm (`projection.DEFAULT_NEAR`).
+    Clipping is still done in homogeneous space, so the division stays safe.
+  - Test: camera 0.5–30 cm from the plane next to a corner, 3 points behind it, several angles.
+    The cut now matches ray casting with 0 % mismatch; with the old 10 cm plane the mismatch was up to 80 %.
+  - If you pass `projection = {...}` yourself, drop `near = 10` (or set `near = 0.01`).
+- [x] 2. Upscale the solution to N >= 3 points (5, 6, ...). Estimate the complexity against the current implementation; if similar, implement. Reuse existing objects: create the needed UI Vertical Boxes or remove the ones no longer needed.
+  - Estimate: small compared with the project. Clipping, decomposition and the box solver already handled any
+    convex polygon (a clipped rectangle has up to 8 vertices). Only the input check (exactly 4 points) and the point
+    lookup were tied to 4. So it is implemented.
+  - Done: N ≥ 3 coplanar points (up to 64) in any order. Non-convex input, where a point lies inside the others,
+    gives `invalid_points`. `run_in_game` finds `point_001`, `point_002`, … automatically while they exist
+    (or use `point_names` / `point_prefix` / `points_parent`).
+  - The chain is resized on every call: missing boxes are spawned, surplus ones deleted, existing ones reused.
+  - Tests: 3/5/6/8/12-gons on random cameras are exact and match ray casting. Box counts: at most 2 for a
+    triangle, 3 for 5–6 points, 4 for 8 and 6 for 12.
+- [x] 3. Check whether deleting UI Layer leaves it unrestored with the boxes. Search/create a UI layer with a more unique name like "Portal UI Layer". For several portals use wl_get_object_below to search only inside a unique parent, or pass the UI Layer object name to run_in_game.
+  - Checked: yes, it was not restored. With the layer missing, `ensure_chain` stopped with `missing_layer`.
+  - Done: each portal has its own layer, `opts.layer` (default **"Portal UI Layer"**). It is found by name, or
+    spawned as a `UILayer` when missing. Boxes and the render target are searched only below it with
+    `wl_get_object_below`.
+  - Found objects are cached per layer + prefix and re-checked with `wl_is_object_valid`. After the layer is
+    deleted, the next call spawns the layer and the whole chain again (it may take a few frames because of the
+    spawn quota).
+  - Several portals: give each one its own `layer` (and `points_parent` for its points); the same prefix is fine.
+    `set_chain_visible`, `remove_chain` and `restore_image` also take `{ layer = ... }`.
+  - Note: the old chain under "UI Layer" is no longer used. Remove it once with
+    `WF.unreal_adapter.remove_chain("PRJ_", { layer = "UI Layer" })`, or pass `layer = "UI Layer"` to keep using it.
+  - Not tested live: whether a freshly spawned UILayer needs any option set to show up.
+- [x] 4. Portal visibility (player behind a wall looking towards the portal): raytracing towards the points vs a trigger zone to hide/unhide. Give an opinion.
+  - Opinion: use a **trigger zone as the main switch**, and maybe a small ray check inside it. Ray checks alone are not enough.
+    - The UI cut is always drawn on top of the scene. So the only honest choices are "show the whole portal" or
+      "hide it"; partial occlusion (a wall covering half the portal) cannot be shown either way.
+    - Rays to the 4 corners give wrong answers in both directions: all corners hidden while the middle is visible
+      (your example), or all corners visible while a pillar covers the middle. Making that reliable needs a grid of
+      rays across the portal every frame, which is the expensive path.
+    - Trigger zones are cheap, deterministic and set by the level designer: "portal visible from these rooms".
+      Outside the zone, hide the chain and skip `run_in_game` entirely, which also saves the per-frame cost.
+  - Suggested combination:
+    1. Zone enter/leave toggles the portal and the per-frame update.
+    2. Inside the zone, optionally a few rays (corners + centre + edge midpoints, aimed slightly in front of the
+       plane) every 5–10 frames. Treat the portal as visible if any ray is free, and add a short delay before
+       hiding to avoid flicker.
+    3. Also hide when the camera is behind the portal plane (one-sided portal): one dot product, no rays. I can add
+       this to `run_in_game` if you want it.
+- [x] 5. README "Not verified yet: the real render (TASK 10.4)" is out of date (tested live, works with FOV 90). NOTES.md is no longer needed, so remove the mentions of it from README.
+  - Done: README now says the current version was tested live with FOV 90 and works. The "Not verified yet
+    (TASK 10.4)" block and every mention of NOTES.md are removed (also in the code comments). The "what is
+    verified" section is updated, and the 2026-12-04 changes are marked as not yet tested live.
+- [x] 6. Initialize RenderWidth and RenderHeight with the screen size when the UIRenderTarget is created.
+  - Done: when the `UIRenderTarget` is spawned, `RenderWidth`/`RenderHeight` are set at once to
+    `wl_get_screen_width()`/`wl_get_screen_height()` (also in `restore_image`). After that they are written only
+    when the value changes, not every frame. An existing render target keeps its size. Tested on the fake engine.
+- Common: tests 7307/0 (`docs/test_results.txt`), bundle rebuilt (`dist/game_bundle.lua`), sandbox check passed,
+  examples regenerated. Not verified in the game yet.

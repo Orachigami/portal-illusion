@@ -116,11 +116,11 @@ function cases.near_plane_case()
   }
 end
 
--- the 8-vertex scene recorded in NOTES.md (session 7g), with the calibrated
+-- the 8-vertex scene recorded live (session 7g), with the calibrated
 -- screen law sx = 960 + 830*ndx, sy = 540 + 947*ndy expressed as fov_x / fov_y
 function cases.notes_scene_7g()
   local t60 = math.tan(math.rad(60))
-  local kx_px = 2 * 830 / t60        -- px per unit of x/depth  (sx = 960 + kx_px * x/z), NOTES session 10 law
+  local kx_px = 2 * 830 / t60        -- px per unit of x/depth  (sx = 960 + kx_px * x/z), live session 10 law
   local ky_px = 947 * (960 / 540) / t60
   local fov_x = 2 * math.deg(math.atan(960 / kx_px))
   local fov_y = 2 * math.deg(math.atan(540 / ky_px))
@@ -131,7 +131,7 @@ function cases.notes_scene_7g()
     camera = { position = { x = 811.854, y = -437.304, z = 387.384 }, rotation = { pitch = -31.363, yaw = -18.911, roll = 0 } },
     projection = { type = "perspective", fov_deg = fov_x, fov_y_deg = fov_y, near = 10 },
     expect_vertices = 8,
-    -- vertices reported in NOTES.md (calibrated law), for a regression check
+    -- vertices measured live (calibrated law), for a regression check
     reference = { { 1920.00, 356.22 }, { 1687.70, 0.00 }, { 260.79, 0.00 }, { 0.00, 265.12 },
                   { 0.00, 738.35 }, { 374.41, 1080.00 }, { 1585.46, 1080.00 }, { 1920.00, 831.43 } },
   }
@@ -159,19 +159,40 @@ end
 
 -- ------------------------------------------------------------ fake engine
 function cases.fake_engine()
-  local fake = { objects = {}, writes = 0, quota = 1000 }
-  local objects = fake.objects
+  -- objects[name] = latest live object with that name; fake.all = every object
+  -- (names may repeat, as in the game). Deleting an object deletes its children.
+  local fake = { objects = {}, all = {}, writes = 0, quota = 1000, cascade = true, spawned = 0 }
+  local objects, all = fake.objects, fake.all
   local function new(prop, name)
     local o = { prop = prop, name = name, float = {}, int = {}, color = {}, parent = nil }
     objects[name] = o
+    all[#all + 1] = o
     return o
   end
   new("UILayer", "UI Layer")
+  local function below(o, p)
+    local q = o.parent
+    while q do
+      if q == p then return true end
+      q = q.parent
+    end
+    return false
+  end
+  fake.new = new
   local api = {}
   function api.wl_get_object(name) return objects[name] end
+  function api.wl_get_object_below(name, parent)
+    for i = 1, #all do
+      local o = all[i]
+      if not o.deleted and o.name == name and below(o, parent) then return o end
+    end
+    return nil
+  end
+  function api.wl_is_object_valid(o) return o ~= nil and not o.deleted end
   function api.wl_editor_spawn_prop(prop, name)
     if fake.quota <= 0 then return nil end
     fake.quota = fake.quota - 1
+    fake.spawned = fake.spawned + 1
     return new(prop, name)
   end
   function api.wl_set_object_parent(o, p) o.parent = p; return true end
@@ -183,7 +204,7 @@ function cases.fake_engine()
     local function set(x)
       x.visible = v
       if recursive then
-        for _, c in pairs(objects) do if c.parent == x then set(c) end end
+        for i = 1, #all do local c = all[i]; if c.parent == x and not c.deleted then set(c) end end
       end
     end
     set(o)
@@ -192,8 +213,23 @@ function cases.fake_engine()
   function api.wl_set_object_bool_option(o, k, v) o.bool = o.bool or {}; o.bool[k] = v; fake.writes = fake.writes + 1 end
   function api.wl_set_object_color_option(o, k, v) o.color[k] = v; fake.writes = fake.writes + 1 end
   function api.wl_make_color(r, g, b, a) return { r = r, g = g, b = b, a = a } end
+  local function delete(o)
+    o.deleted = true
+    if objects[o.name] == o then
+      objects[o.name] = nil
+      for i = #all, 1, -1 do  -- another live object with that name becomes the global match
+        local c = all[i]
+        if not c.deleted and c.name == o.name then objects[o.name] = c; break end
+      end
+    end
+    if fake.cascade then
+      for i = 1, #all do local c = all[i]; if c.parent == o and not c.deleted then delete(c) end end
+    else
+      for i = 1, #all do local c = all[i]; if c.parent == o then c.parent = nil end end
+    end
+  end
   function api.wl_editor_delete_object(o)
-    if o and objects[o.name] == o then objects[o.name] = nil; return true end
+    if o and not o.deleted then delete(o); return true end
     return false
   end
   function api.wl_get_screen_width() return VW end

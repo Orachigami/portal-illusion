@@ -41,9 +41,10 @@ function main.reconstruct(result)
 end
 
 -- input = {
---   points     = { p1, p2, p3, p4 }  world positions ({x,y,z} or {1,2,3})
+--   points     = { p1, p2, ..., pN }  N >= 3 coplanar points of a convex polygon,
+--                world positions ({x,y,z} or {1,2,3}), any order
 --   camera     = { position = ..., rotation = {pitch, yaw, roll} } or forward/up
---   projection = { type = "perspective", fov_deg = 90, fov_y_deg = nil, near = 10, far = nil }
+--   projection = { type = "perspective", fov_deg = 90, fov_y_deg = nil, near = 0.01, far = nil }
 --                | { type = "orthographic", width = ..., near = 0, far = nil }
 --   viewport   = { width = 1920, height = 1080 }
 --   options    = { margin = 4, pairing = "best"|"adjacent", skip_border_edges = true,
@@ -55,7 +56,7 @@ function main.solve(input)
   local vp = input.viewport
 
   -- 1. projection with homogeneous clipping
-  local proj, e = projection.project_rect(input.points, input.camera, input.projection, vp)
+  local proj, e = projection.project_polygon(input.points, input.camera, input.projection, vp)
   if not proj then return fail("projection", e) end
   local poly = proj.polygon
 
@@ -101,6 +102,7 @@ function main.solve(input)
       strips = #info.strips,
       input_order = proj.input.order,
       is_rectangle = proj.input.is_rectangle,
+      point_count = proj.input.count,
       max_corner_error = sol.max_corner_error,
     },
   }
@@ -155,8 +157,31 @@ function main.apply(result, adapter, opts)
   return adapter.apply_chain(result, opts)
 end
 
--- In-game convenience. opts = { api = _G, point_names = {...}, projection = {...},
---   prefix = "PRJ_", color = {r,g,b,a}, options = {...} }
+-- Point objects for run_in_game: explicit names, or point_001, point_002, ...
+-- for as long as they exist (so 3, 5, 6 ... points work without listing them).
+local function discover_points(adapter, opts)
+  if opts.point_names then return opts.point_names end
+  local prefix = opts.point_prefix or "point_"
+  local names = {}
+  for k = 1, projection.MAX_POINTS do
+    local name = prefix .. string.format("%03d", k)
+    if not adapter.find_point(name, opts) then break end
+    names[k] = name
+  end
+  return names
+end
+
+-- In-game convenience.
+-- opts = {
+--   api          = _G,                 game functions of the calling prop (optional)
+--   layer        = "Portal UI Layer",  UI layer of THIS portal; found or spawned (UILayer)
+--   prefix       = "PRJ_",             box / render target names, searched only below the layer
+--   point_names  = {...}               or automatic point_001, point_002, ... (N >= 3)
+--   point_prefix = "point_",           for the automatic search
+--   points_parent = "My Portal",       optional: search the points only below this object
+--   projection   = { type = "perspective", fov_deg = 90, near = 0.01 },
+--   options      = {...}, color, image_options, verify
+-- }
 function main.run_in_game(opts)
   local adapter = require("unreal_adapter")
   opts = opts or {}
@@ -170,12 +195,18 @@ function main.run_in_game(opts)
     return fail("input", { code = "missing_game_functions",
       message = "not reachable from the bundle: " .. list .. " (call with api = _G)" })
   end
-  local points, pe = adapter.read_points(opts.point_names or { "point_001", "point_002", "point_003", "point_004" })
+  local names = discover_points(adapter, opts)
+  if #names < 3 then
+    return fail("input", { code = "invalid_points",
+      message = "at least 3 point objects are required, found " .. #names ..
+        " (" .. (opts.point_prefix or "point_") .. "001 ...)" })
+  end
+  local points, pe = adapter.read_points(names, opts)
   if not points then return fail("input", pe) end
   local input = {
     points = points,
     camera = adapter.read_camera(),
-    projection = opts.projection or { type = "perspective", fov_deg = 90, near = 10 },
+    projection = opts.projection or { type = "perspective", fov_deg = 90, near = projection.DEFAULT_NEAR },
     viewport = adapter.read_viewport(),
     options = opts.options,
   }
@@ -183,15 +214,20 @@ function main.run_in_game(opts)
   if input.options.model == nil then input.options.model = {} end
   if input.options.model.root == nil then input.options.model.root = adapter.root_transform() end
   local result = main.solve(input)
+  result.point_names = names
   if result.status ~= "ok" then
     -- all points behind the view: hide the chain instead of leaving a stale picture
     if result.code == "not_visible" and result.behind_camera == #points then
-      result.hidden = adapter.set_chain_visible(opts.prefix or "PRJ_", false)
+      result.hidden = adapter.set_chain_visible(opts.prefix or "PRJ_", false, opts)
     end
     return result
   end
   local ok, ae = main.apply(result, adapter, opts)
-  if not ok then return fail("apply", ae) end
+  if not ok then
+    local f = fail("apply", ae)
+    f.point_names = names
+    return f
+  end
   return result
 end
 

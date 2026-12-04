@@ -1,9 +1,11 @@
-# 3D rectangle → clipped screen polygon → nested UI frames (Lua 5.3)
+# 3D portal polygon → clipped screen polygon → nested UI frames (Lua 5.3)
 
-Implementation of `TASK.md`. The visible screen projection of a 3D rectangle
-is rebuilt from nested, clipping UI Vertical Boxes. Each box shows one
-parallelogram. The deepest UI Image is visible only where all the boxes
-overlap.
+Implementation of `TASK.md`. The visible screen projection of a flat 3D portal
+(a rectangle, or any convex polygon given by N ≥ 3 points) is rebuilt from
+nested, clipping UI Vertical Boxes. Each box shows one parallelogram. The
+deepest UI Render Target is visible only where all the boxes overlap.
+
+Status: tested live in the game by the user with camera FOV 90; it renders correctly.
 
 ```
 src/vector.lua          2D/3D vectors, atan2 without math.atan2
@@ -42,9 +44,11 @@ It avoids everything the game sandbox lacks: `require` (the bundle supplies its 
 
 ## Algorithm
 
-1. **Input check.** The input is 4 finite, distinct, coplanar points. They are
-   put in cyclic order around their centroid, so "bow-tie" input orders such as
-   TL, TR, BL, BR work.
+1. **Input check.** The input is N ≥ 3 finite, distinct, coplanar points
+   (4 for a rectangle; 3, 5, 6 … for other portal shapes, up to 64). They are put
+   in cyclic order around their centroid, so any input order works (for example the
+   "bow-tie" order TL, TR, BL, BR). The polygon must be convex: a point that lies
+   inside the others is rejected with `invalid_points`.
 2. **Projection without early division.** world → view (UE axes: X forward,
    Y right, Z up) → homogeneous clip space `(X, Y, Z, W)`.
    - Perspective: `X = x·kx`, `Y = y·ky`, `W = depth`. `kx = 1/tan(fov/2)`.
@@ -56,6 +60,9 @@ It avoids everything the game sandbox lacks: `require` (the bundle supplies its 
    The X/Y planes are the viewport borders, so this is real geometric clipping, not clamping.
    The result can have 3 to 10 vertices.
 4. **Divide and map to pixels.** The near plane guarantees `W ≥ near > 0`.
+   The default near plane is **0.01 cm**, not the renderer's 10 cm. The portal is a UI cut-out, not geometry
+   clipped by the renderer, so everything in front of the eye is visible. With a 10 cm near plane, a camera a few cm
+   from the portal plane lost most of the cut: a small triangle instead of the rest of the screen.
    Pixels: `sx = (X/W+1)/2·vw`, `sy = (1−Y/W)/2·vh` (origin top-left, y down). Values within 1e-7 px
    of a border snap to it; this only removes rounding noise.
    The polygon is then normalized: duplicates and collinear points are removed and the orientation is made positive.
@@ -93,7 +100,7 @@ It avoids everything the game sandbox lacks: `require` (the bundle supplies its 
 | frame local | box layout rect `[0,w]×[0,h]` (default: fills its parent, `w×h = viewport`) | UI units |
 
 Camera orientation: either `rotation = {pitch, yaw, roll}` in degrees, or `forward` (+ optional `up`).
-`wl_get_camera_rotation()` returns `(roll, pitch, yaw)` in `(x, y, z)`; this was verified live (NOTES §12.7),
+`wl_get_camera_rotation()` returns `(roll, pitch, yaw)` in `(x, y, z)`; this was verified live,
 and the adapter converts it.
 
 **One frame (FWidgetTransform order):** Scale → Shear → Rotation → Translation, about the render pivot `p`
@@ -127,7 +134,7 @@ The model is configurable: `pivot`, `base` (layout rect), `image_base`, `root`, 
 `main.solve` returns either `{status="ok", ...}` or `{status="error", stage, code, message}`.
 
 Possible codes:
-- `invalid_input`, `invalid_points` (NaN, fewer than 4 points, duplicates, non-coplanar, zero edge)
+- `invalid_input`, `invalid_points` (NaN, fewer than 3 points, duplicates, non-coplanar, not convex, zero edge)
 - `invalid_camera` (fov, near, far, type, missing orientation, up ∥ forward), `invalid_viewport`
 - `not_visible` (empty clip result, all points behind the camera), `degenerate_polygon` (edge-on or thinner than 0.25 px)
 - `non_convex`, `degenerate_parallelogram`, `decomposition_failed`
@@ -140,27 +147,40 @@ back, and stops on the first mismatch.
 ## In the game
 
 1. Run `dist/game_bundle.lua` once (for example as the Code of a Lua prop). It defines the global `WF`.
-2. Run:
+2. Run (every frame):
    ```lua
    local r = WF.main.run_in_game{
-     api         = _G,   -- optional: table that holds the wl_* functions (default: _G)
-     point_names = { "point_001", "point_002", "point_003", "point_004" },
-     projection  = { type = "perspective", fov_deg = 120, near = 10 },
-     prefix      = "PRJ_",
+     api        = _G,                 -- optional: table that holds the wl_* functions (default: _G)
+     layer      = "Portal UI Layer",  -- this portal's UI layer (default "Portal UI Layer")
+     prefix     = "PRJ_",
+     -- points: point_001, point_002, ... are found automatically (3 or more);
+     -- or point_names = {...}, point_prefix = "point_", points_parent = "My Portal"
    }
-   print(r.status, r.code, r.message, r.vertex_count, r.frame_count)
+   print(r.status, r.code, r.message, #(r.point_names or {}), r.vertex_count, r.frame_count)
    ```
-   This builds `UI Layer → PRJ_1 … PRJ_N (UIVerticalBox) → PRJ_IMG (UIRenderTarget)`, writes and verifies the 7 options
-   on each box, and colors the image. Surplus boxes from a longer earlier chain are deleted.
-   `WF.unreal_adapter.remove_chain("PRJ_")` cleans up.
-   If the result is `missing_game_functions`, the bundle cannot reach the `wl_*` functions
-   from where it was executed; pass `api = _G` from the calling prop. `WF.unreal_adapter.check_api()`
-   lists what is missing, `print(WF.unreal_adapter.api_types())` prints the Lua type of each.
-   Game functions are C++ bindings: their `type()` may be `userdata`/`table`, not `function`. Engine errors come back as `engine_error` with the original message.
-   **Visibility:** if all points are behind the camera, `run_in_game` returns `not_visible` and hides the chain
-   (`wl_set_object_visibility(PRJ_1, false, true)`, `result.hidden = true`). The next successful apply shows it again.
+   This builds `Portal UI Layer → PRJ_1 … PRJ_N (UIVerticalBox) → PRJ_IMG (UIRenderTarget)`, writes and
+   verifies the 7 options on each box. The default projection is `{ type = "perspective", fov_deg = 90, near = 0.01 }`.
+   - **Points:** without `point_names`, the script uses `point_001`, `point_002`, … for as long as they exist.
+     Adding or deleting point objects changes the portal shape. The box chain grows or shrinks to match:
+     missing boxes are spawned, surplus ones deleted, existing ones reused.
+   - **UI layer:** found by name, or spawned as a `UILayer` with that name when it does not exist. The boxes and
+     the render target are searched only **below** that layer (`wl_get_object_below`). If the layer is deleted,
+     the next call spawns the layer and the whole chain again. Found objects are cached and re-checked with
+     `wl_is_object_valid`, so the per-frame cost is one `wl_get_object` call.
+   - **Several portals:** give each one its own `layer` (and its points their own parent with `points_parent`).
+     The same `prefix` can then be reused, because names are only looked up inside each layer.
+   - **Render target size:** a newly spawned `UIRenderTarget` gets `RenderWidth`/`RenderHeight` = screen size at once.
+     After that they are written only when the value changes.
+   - `WF.unreal_adapter.remove_chain("PRJ_", { layer = "Portal UI Layer", remove_layer = false })` cleans up.
+   - If the result is `missing_game_functions`, the bundle cannot reach the `wl_*` functions
+     from where it was executed; pass `api = _G` from the calling prop. `WF.unreal_adapter.check_api()`
+     lists what is missing, `print(WF.unreal_adapter.api_types())` prints the Lua type of each.
+     Game functions are C++ bindings: their `type()` may be `userdata`/`table`, not `function`. Engine errors come back as `engine_error` with the original message.
+   - **Visibility:** if all points are behind the camera, `run_in_game` returns `not_visible` and hides the chain
+     (`wl_set_object_visibility(PRJ_1, false, true)`, `result.hidden = true`). The next successful apply shows it again.
 3. **Spawn quota:** the game spawns only about 3 new props per executed chunk. If the result is
-   `spawn_quota`, run the same call again; existing boxes are reused.
+   `spawn_quota`, run the same call again; existing objects are reused. A first run with many points (or after the
+   layer was deleted) may need a few frames.
 4. Pure geometry without the UI: `WF.main.solve{points=…, camera=…, projection=…, viewport=…}`.
 
 ## Content image: reverting the parent transforms
@@ -199,31 +219,27 @@ Usage:
 - Pure math: `main.restore_image({ {XScale=2, YScale=2}, ... }, { width=1920, height=1080 })`.
 - `options.model.image_rect = {x, y, w, h}` places the original image in a part of the screen instead of the full viewport.
 
-## What is verified, and what still needs the live game
+## What is verified
 
-Verified offline, 2026-12-02, LuaJIT 2.1 (see `docs/test_results.txt`):
-- 7,026 checks pass by default, and 26,741 pass with `SEEDS=3000`.
-- Projection: matches the pinhole formula, finite and in-viewport on random scenes, exact edge intersections,
-  vertex counts 3/4/5/6/7/8, near plane (including points 1e-9 from it), far plane, orthographic, bow-tie input.
-- The session-7g scene from `NOTES.md` reproduces the 8 recorded live vertices to within 0.1 px.
-- Geometry: every frame contains the polygon, every edge is covered, the intersection equals the polygon.
-  Pixel sampling found 0 missing and 0 extra pixels.
-- Transforms: compose/decompose round trip in all 4 modes, UMG order and pivot, relative chain exact
-  (≤ 1e-6 px), absolute-as-local shown to be wrong, content layer back to identity, UI scale / pivot / base variants.
-- Adapter on a fake engine: parents, options, read-back, surplus deletion, no writes for invalid results, spawn quota.
-- The bundle runs with the sandbox's missing functions removed (`tests/sandbox_check.lua`).
-
-**Not verified yet: the real render (TASK 10.4).** It needs the game. The frame model above is the
-standard UMG render transform. Earlier live probes (NOTES §10c) agree with it for one level:
-center pivot, `XPositionOffset` as a center offset, shear applied after scale. Before trusting deep
-chains, check these in the game:
-
-1. A 2-box chain whose parent has non-zero scale and shear: is the child's `XPositionOffset` in parent-local units
-   (the UMG model, used here) or in screen pixels?
-2. The sign and pivot of `RotationOffset`. If rotation misbehaves, set `options.model.mode = "shear"` or keep `"auto"`.
-   Most frames use rotation 0, but not all.
-3. Then compare a window screenshot of the chain against `result.polygon`, with tolerances of 0.5 px on corners and 2 px on edges.
-
-The earlier 8-box chain failed live (NOTES §10–10c). It used one strip per edge with offsets up to
-about 2150 px and scales above 2. Here an octagon needs 1–2 boxes, and offsets stay near the screen.
-That makes the live check much smaller.
+- **Live:** the user tested the current version in the game with camera FOV 90; the cut and the restored
+  render target are correct.
+- **Offline**, LuaJIT 2.1 (see `docs/test_results.txt`):
+  - 7,307 checks pass by default.
+  - Projection: matches the pinhole formula, finite and in-viewport on random scenes, exact edge intersections,
+    vertex counts 3/4/5/6/7/8, near plane (including points 1e-9 from it), far plane, orthographic, bow-tie input.
+  - Camera 0.5–30 cm from the portal plane next to a corner, with 3 points behind it: the cut matches ray casting
+    (0 % mismatch). With the old 10 cm near plane, the mismatch was up to 80 %.
+  - N-point portals (3, 5, 6, 8, 12 points, random order and placement): exact, and they match ray casting.
+    The number of boxes grows slowly: a 12-gon needs at most 6.
+  - The 8-vertex scene recorded in a live session reproduces the recorded vertices to within 0.1 px.
+  - Geometry: every frame contains the polygon, every edge is covered, the intersection equals the polygon.
+    Pixel sampling found 0 missing and 0 extra pixels.
+  - Transforms: compose/decompose round trip in all 4 modes, UMG order and pivot, relative chain exact
+    (≤ 1e-6 px), absolute-as-local shown to be wrong, content layer back to identity, UI scale / pivot / base variants.
+  - Adapter on a fake engine: parents, options, read-back, surplus deletion, no writes for invalid results,
+    spawn quota, layer re-created after deletion (with and without child deletion), two portals with the same
+    prefix, chain resized when points are added or removed, render size set when the render target is created.
+  - The bundle runs with the sandbox's missing functions removed (`tests/sandbox_check.lua`).
+- **Not verified live yet:** the changes of 2026-12-04 (near plane 0.01, N points, own UI layer, render size at
+  creation). They only use game functions that are already in use, plus `wl_get_object_below` and
+  `wl_is_object_valid` from the documentation.

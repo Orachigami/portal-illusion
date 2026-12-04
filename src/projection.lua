@@ -21,6 +21,13 @@ local projection = {}
 projection.PLANARITY_TOL = 1e-3   -- relative to the quad size
 projection.SNAP_EPS = 1e-7        -- px, removes rounding noise at the viewport border
 projection.MIN_WIDTH_PX = 0.25    -- px, thinner polygons are treated as degenerate (edge-on)
+-- Default near plane for perspective. The portal is a UI cut-out, not geometry
+-- clipped by the renderer, so the visible part is everything in front of the
+-- eye (depth > 0). A near plane of 10 cm cut away most of the portal when the
+-- camera was a few cm from the portal plane (TASKS 2026-12-04 #1). A tiny
+-- positive near keeps the division safe and changes nothing measurable.
+projection.DEFAULT_NEAR = 0.01
+projection.MAX_POINTS = 64
 
 local function err(code, message) return nil, { code = code, message = message } end
 
@@ -69,7 +76,7 @@ end
 
 -- --------------------------------------------------------------- projection
 
--- proj = { type = "perspective", fov_deg = 90 (horizontal), fov_y_deg = nil, near = 10, far = nil }
+-- proj = { type = "perspective", fov_deg = 90 (horizontal), fov_y_deg = nil, near = 0.01, far = nil }
 --     or { type = "orthographic", width = <world units across the viewport>, height = nil,
 --          near = 0, far = nil }
 -- viewport = { width = px, height = px }
@@ -98,7 +105,7 @@ function projection.build(proj, viewport)
     else
       P.ky = P.kx * vw / vh
     end
-    P.near = proj.near or 10
+    P.near = proj.near or projection.DEFAULT_NEAR
     if not is_finite(P.near) or P.near <= 0 then
       return err("invalid_camera", "perspective near must be finite and > 0")
     end
@@ -207,20 +214,26 @@ function projection.cyclic_order(points)
   return out, order, nrm, c
 end
 
--- Validates the 3D input quad. Returns ordered points, info or nil, err.
-function projection.validate_rect(points)
-  if type(points) ~= "table" or #points ~= 4 then
-    return err("invalid_points", "exactly 4 points are required")
+-- Validates the 3D input: N >= 3 coplanar points forming a convex polygon
+-- (any order: they are sorted around their centroid). Returns ordered points,
+-- info or nil, err.
+function projection.validate_points(points)
+  if type(points) ~= "table" or #points < 3 then
+    return err("invalid_points", "at least 3 points are required")
+  end
+  local n = #points
+  if n > projection.MAX_POINTS then
+    return err("invalid_points", "at most " .. projection.MAX_POINTS .. " points are supported")
   end
   local pts = {}
-  for i = 1, 4 do
+  for i = 1, n do
     local p = vector.to3(points[i])
     if not p then return err("invalid_points", "point " .. i .. " is missing or not finite") end
     pts[i] = p
   end
   local size = 0
-  for i = 1, 4 do
-    for j = i + 1, 4 do
+  for i = 1, n do
+    for j = i + 1, n do
       local d = vector.len3(vector.sub3(pts[i], pts[j]))
       if d > size then size = d end
       if d <= 1e-9 * (1 + vector.len3(pts[i])) then
@@ -231,39 +244,52 @@ function projection.validate_rect(points)
   local ordered, order, nrm, centroid = projection.cyclic_order(pts)
   if not ordered then return err("invalid_points", "points are collinear") end
   local planar = 0
-  for i = 1, 4 do
+  for i = 1, n do
     local d = abs(vector.dot3(vector.sub3(ordered[i], centroid), nrm))
     if d > planar then planar = d end
   end
   if planar > projection.PLANARITY_TOL * size then
     return err("invalid_points", string.format("points are not coplanar (%.4g > %.4g)", planar, projection.PLANARITY_TOL * size))
   end
-  -- rectangle diagnostics (not an error: any planar convex quad is accepted)
-  local max_cos = 0
-  for i = 1, 4 do
-    local a = vector.norm3(vector.sub3(ordered[i % 4 + 1], ordered[i]))
-    local b = vector.norm3(vector.sub3(ordered[(i - 2) % 4 + 1], ordered[i]))
-    if not (a and b) then return err("invalid_points", "zero-length rectangle edge") end
-    local cs = abs(vector.dot3(a, b))
-    if cs > max_cos then max_cos = cs end
+  -- convexity in the plane: every turn has the same sign (straight angles allowed)
+  local max_cos, concave = 0, false
+  for i = 1, n do
+    local a = vector.sub3(ordered[i % n + 1], ordered[i])
+    local b = vector.sub3(ordered[(i + 1) % n + 1], ordered[i % n + 1])
+    local an, bn = vector.norm3(a), vector.norm3(b)
+    if not (an and bn) then return err("invalid_points", "zero-length polygon edge") end
+    local turn = vector.dot3(vector.cross3(an, bn), nrm)
+    if turn < -projection.PLANARITY_TOL then concave = true end
+    local back = vector.norm3(vector.sub3(ordered[(i - 2) % n + 1], ordered[i]))
+    if back then
+      local cs = abs(vector.dot3(an, back))
+      if cs > max_cos then max_cos = cs end
+    end
   end
-  return ordered, { order = order, normal = nrm, centroid = centroid, size = size,
-                    planarity = planar, is_rectangle = max_cos < 1e-3, max_corner_cos = max_cos }
+  if concave then
+    return err("invalid_points", "points do not form a convex polygon (one of them lies inside the others)")
+  end
+  -- rectangle diagnostics (not an error: any planar convex polygon is accepted)
+  return ordered, { order = order, normal = nrm, centroid = centroid, size = size, count = n,
+                    planarity = planar, is_rectangle = (n == 4 and max_cos < 1e-3), max_corner_cos = max_cos }
 end
+projection.validate_rect = projection.validate_points  -- old name
 
 -- ----------------------------------------------------------- main function
 
+-- Projects a planar convex polygon given by N >= 3 world points.
 -- Returns { polygon = screen polygon (positive orientation), ... } or nil, err.
-function projection.project_rect(points, camera, proj, viewport)
-  local pts, info = projection.validate_rect(points)
+function projection.project_polygon(points, camera, proj, viewport)
+  local pts, info = projection.validate_points(points)
   if not pts then return nil, info end
   local basis, e = projection.camera_basis(camera)
   if not basis then return nil, e end
   local P, e2 = projection.build(proj, viewport)
   if not P then return nil, e2 end
 
+  local n = #pts
   local clip, behind = {}, 0
-  for i = 1, 4 do
+  for i = 1, n do
     local v = projection.to_view(basis, pts[i])
     if P.kind == "perspective" and v.z <= 0 then behind = behind + 1 end
     clip[i] = projection.to_clip(P, v)
@@ -273,7 +299,7 @@ function projection.project_rect(points, camera, proj, viewport)
   local active = {}
   for k = 1, #planes do
     local pl = planes[k]
-    for i = 1, 4 do
+    for i = 1, n do
       local c = clip[i]
       if pl.a * c.x + pl.b * c.y + pl.c * c.z + pl.d * c.w < 0 then
         active[#active + 1] = pl.name
@@ -285,7 +311,7 @@ function projection.project_rect(points, camera, proj, viewport)
   local clipped = polygon_clip.clip_homogeneous(clip, planes)
   if #clipped == 0 then
     local _, e = err("not_visible", "rectangle is outside the view volume" ..
-      (behind == 4 and " (all points behind the camera)" or ""))
+      (behind == n and " (all points behind the camera)" or ""))
     e.behind_camera = behind
     return nil, e
   end
@@ -315,5 +341,7 @@ function projection.project_rect(points, camera, proj, viewport)
     projection = P,
   }
 end
+
+projection.project_rect = projection.project_polygon  -- old name
 
 return projection

@@ -585,6 +585,13 @@ local projection = {}
 projection.PLANARITY_TOL = 1e-3   -- relative to the quad size
 projection.SNAP_EPS = 1e-7        -- px, removes rounding noise at the viewport border
 projection.MIN_WIDTH_PX = 0.25    -- px, thinner polygons are treated as degenerate (edge-on)
+-- Default near plane for perspective. The portal is a UI cut-out, not geometry
+-- clipped by the renderer, so the visible part is everything in front of the
+-- eye (depth > 0). A near plane of 10 cm cut away most of the portal when the
+-- camera was a few cm from the portal plane (TASKS 2026-12-04 #1). A tiny
+-- positive near keeps the division safe and changes nothing measurable.
+projection.DEFAULT_NEAR = 0.01
+projection.MAX_POINTS = 64
 
 local function err(code, message) return nil, { code = code, message = message } end
 
@@ -633,7 +640,7 @@ end
 
 -- --------------------------------------------------------------- projection
 
--- proj = { type = "perspective", fov_deg = 90 (horizontal), fov_y_deg = nil, near = 10, far = nil }
+-- proj = { type = "perspective", fov_deg = 90 (horizontal), fov_y_deg = nil, near = 0.01, far = nil }
 --     or { type = "orthographic", width = <world units across the viewport>, height = nil,
 --          near = 0, far = nil }
 -- viewport = { width = px, height = px }
@@ -662,7 +669,7 @@ function projection.build(proj, viewport)
     else
       P.ky = P.kx * vw / vh
     end
-    P.near = proj.near or 10
+    P.near = proj.near or projection.DEFAULT_NEAR
     if not is_finite(P.near) or P.near <= 0 then
       return err("invalid_camera", "perspective near must be finite and > 0")
     end
@@ -771,20 +778,26 @@ function projection.cyclic_order(points)
   return out, order, nrm, c
 end
 
--- Validates the 3D input quad. Returns ordered points, info or nil, err.
-function projection.validate_rect(points)
-  if type(points) ~= "table" or #points ~= 4 then
-    return err("invalid_points", "exactly 4 points are required")
+-- Validates the 3D input: N >= 3 coplanar points forming a convex polygon
+-- (any order: they are sorted around their centroid). Returns ordered points,
+-- info or nil, err.
+function projection.validate_points(points)
+  if type(points) ~= "table" or #points < 3 then
+    return err("invalid_points", "at least 3 points are required")
+  end
+  local n = #points
+  if n > projection.MAX_POINTS then
+    return err("invalid_points", "at most " .. projection.MAX_POINTS .. " points are supported")
   end
   local pts = {}
-  for i = 1, 4 do
+  for i = 1, n do
     local p = vector.to3(points[i])
     if not p then return err("invalid_points", "point " .. i .. " is missing or not finite") end
     pts[i] = p
   end
   local size = 0
-  for i = 1, 4 do
-    for j = i + 1, 4 do
+  for i = 1, n do
+    for j = i + 1, n do
       local d = vector.len3(vector.sub3(pts[i], pts[j]))
       if d > size then size = d end
       if d <= 1e-9 * (1 + vector.len3(pts[i])) then
@@ -795,39 +808,52 @@ function projection.validate_rect(points)
   local ordered, order, nrm, centroid = projection.cyclic_order(pts)
   if not ordered then return err("invalid_points", "points are collinear") end
   local planar = 0
-  for i = 1, 4 do
+  for i = 1, n do
     local d = abs(vector.dot3(vector.sub3(ordered[i], centroid), nrm))
     if d > planar then planar = d end
   end
   if planar > projection.PLANARITY_TOL * size then
     return err("invalid_points", string.format("points are not coplanar (%.4g > %.4g)", planar, projection.PLANARITY_TOL * size))
   end
-  -- rectangle diagnostics (not an error: any planar convex quad is accepted)
-  local max_cos = 0
-  for i = 1, 4 do
-    local a = vector.norm3(vector.sub3(ordered[i % 4 + 1], ordered[i]))
-    local b = vector.norm3(vector.sub3(ordered[(i - 2) % 4 + 1], ordered[i]))
-    if not (a and b) then return err("invalid_points", "zero-length rectangle edge") end
-    local cs = abs(vector.dot3(a, b))
-    if cs > max_cos then max_cos = cs end
+  -- convexity in the plane: every turn has the same sign (straight angles allowed)
+  local max_cos, concave = 0, false
+  for i = 1, n do
+    local a = vector.sub3(ordered[i % n + 1], ordered[i])
+    local b = vector.sub3(ordered[(i + 1) % n + 1], ordered[i % n + 1])
+    local an, bn = vector.norm3(a), vector.norm3(b)
+    if not (an and bn) then return err("invalid_points", "zero-length polygon edge") end
+    local turn = vector.dot3(vector.cross3(an, bn), nrm)
+    if turn < -projection.PLANARITY_TOL then concave = true end
+    local back = vector.norm3(vector.sub3(ordered[(i - 2) % n + 1], ordered[i]))
+    if back then
+      local cs = abs(vector.dot3(an, back))
+      if cs > max_cos then max_cos = cs end
+    end
   end
-  return ordered, { order = order, normal = nrm, centroid = centroid, size = size,
-                    planarity = planar, is_rectangle = max_cos < 1e-3, max_corner_cos = max_cos }
+  if concave then
+    return err("invalid_points", "points do not form a convex polygon (one of them lies inside the others)")
+  end
+  -- rectangle diagnostics (not an error: any planar convex polygon is accepted)
+  return ordered, { order = order, normal = nrm, centroid = centroid, size = size, count = n,
+                    planarity = planar, is_rectangle = (n == 4 and max_cos < 1e-3), max_corner_cos = max_cos }
 end
+projection.validate_rect = projection.validate_points  -- old name
 
 -- ----------------------------------------------------------- main function
 
+-- Projects a planar convex polygon given by N >= 3 world points.
 -- Returns { polygon = screen polygon (positive orientation), ... } or nil, err.
-function projection.project_rect(points, camera, proj, viewport)
-  local pts, info = projection.validate_rect(points)
+function projection.project_polygon(points, camera, proj, viewport)
+  local pts, info = projection.validate_points(points)
   if not pts then return nil, info end
   local basis, e = projection.camera_basis(camera)
   if not basis then return nil, e end
   local P, e2 = projection.build(proj, viewport)
   if not P then return nil, e2 end
 
+  local n = #pts
   local clip, behind = {}, 0
-  for i = 1, 4 do
+  for i = 1, n do
     local v = projection.to_view(basis, pts[i])
     if P.kind == "perspective" and v.z <= 0 then behind = behind + 1 end
     clip[i] = projection.to_clip(P, v)
@@ -837,7 +863,7 @@ function projection.project_rect(points, camera, proj, viewport)
   local active = {}
   for k = 1, #planes do
     local pl = planes[k]
-    for i = 1, 4 do
+    for i = 1, n do
       local c = clip[i]
       if pl.a * c.x + pl.b * c.y + pl.c * c.z + pl.d * c.w < 0 then
         active[#active + 1] = pl.name
@@ -849,7 +875,7 @@ function projection.project_rect(points, camera, proj, viewport)
   local clipped = polygon_clip.clip_homogeneous(clip, planes)
   if #clipped == 0 then
     local _, e = err("not_visible", "rectangle is outside the view volume" ..
-      (behind == 4 and " (all points behind the camera)" or ""))
+      (behind == n and " (all points behind the camera)" or ""))
     e.behind_camera = behind
     return nil, e
   end
@@ -879,6 +905,8 @@ function projection.project_rect(points, camera, proj, viewport)
     projection = P,
   }
 end
+
+projection.project_rect = projection.project_polygon  -- old name
 
 return projection
 
@@ -1458,9 +1486,15 @@ __mods['unreal_adapter'] = function()
 -- Every wl_* access goes through `api`, so tests can inject a fake engine
 -- with unreal_adapter.set_api(fake).
 --
--- Chain built under the UI Layer prop:
---   UI Layer -> <prefix>1 (UIVerticalBox) -> <prefix>2 -> ... -> <prefix>N -> <prefix>IMG (UIRenderTarget)
--- Boxes clip their children (verified live); the image is the only painted layer.
+-- Chain built under the portal's own UI layer (found or spawned, default name
+-- "Portal UI Layer"):
+--   Portal UI Layer -> <prefix>1 (UIVerticalBox) -> ... -> <prefix>N -> <prefix>IMG (UIRenderTarget)
+-- Boxes clip their children (verified live); the render target is the only painted layer.
+-- Chain objects are looked up only BELOW the layer (wl_get_object_below), so
+-- several portals can use the same prefix as long as each has its own layer.
+-- Found objects are cached per layer+prefix and re-checked with
+-- wl_is_object_valid; if the layer is deleted, the next run spawns it again
+-- together with the whole chain.
 --
 -- Spawn quota: the game returns nil after ~3 fresh wl_editor_spawn_prop calls per
 -- executed chunk. ensure_chain therefore reuses existing objects by name and
@@ -1473,7 +1507,8 @@ local frame_solver = require("frame_solver")
 local unreal_adapter = {}
 
 unreal_adapter.config = {
-  layer_name = "UI Layer",
+  layer_name = "Portal UI Layer",
+  layer_prop = "UILayer",
   box_prop = "UIVerticalBox",
   image_prop = "UIRenderTarget",   -- deepest content layer
   -- alignment integers: 0 Left/Top, 1 Center, 2 Right/Bottom, 3 Fill (verified live)
@@ -1512,6 +1547,7 @@ unreal_adapter.REQUIRED = {
   "wl_set_object_parent", "wl_get_object_parent", "wl_set_object_float_option",
   "wl_get_object_float_option", "wl_set_object_integer_option", "wl_set_object_color_option",
   "wl_make_color", "wl_editor_delete_object", "wl_set_object_visibility",
+  "wl_get_object_below",
 }
 -- Game functions are bound from C++ and need not be Lua functions:
 -- type(wl_get_object) can be "userdata" (or a table) with a __call
@@ -1558,6 +1594,51 @@ function unreal_adapter.find(name)
   return call("wl_get_object", name)
 end
 
+-- Object named `name` somewhere below `parent` (any depth).
+function unreal_adapter.find_below(name, parent)
+  if parent == nil then return unreal_adapter.find(name) end
+  return call("wl_get_object_below", name, parent)
+end
+
+-- false only when the engine says the object is gone; true if it cannot tell.
+function unreal_adapter.is_valid(obj)
+  if obj == nil then return false end
+  local f = G("wl_is_object_valid")
+  if not is_callable(f) then return true end
+  local ok, v = pcall(f, obj)
+  if not ok then return true end
+  return v ~= false
+end
+
+-- Point object, optionally only below opts.points_parent.
+function unreal_adapter.find_point(name, opts)
+  local parent_name = opts and opts.points_parent
+  if parent_name then
+    local parent = unreal_adapter.find(parent_name)
+    if not parent then return nil, nil end
+    return unreal_adapter.find_below(name, parent)
+  end
+  return unreal_adapter.find(name)
+end
+
+-- The portal's UI layer: opts.layer (name) or config.layer_name.
+-- create = true spawns a UILayer with that name when none exists.
+function unreal_adapter.get_layer(opts, create)
+  local cfg = unreal_adapter.config
+  local name = (opts and opts.layer) or cfg.layer_name
+  local layer, le = unreal_adapter.find(name)
+  if le then return err("engine_error", "wl_get_object('" .. name .. "'): " .. le) end
+  if layer and unreal_adapter.is_valid(layer) then return layer, name end
+  if not create then return err("missing_layer", "UI layer '" .. name .. "' not found") end
+  layer = call("wl_editor_spawn_prop", cfg.layer_prop, name)
+  if not layer then return err("spawn_quota", "could not spawn UI layer '" .. name .. "'; run again next frame") end
+  return layer, name
+end
+
+-- cache[layer_name .. "|" .. prefix] = { layer, boxes = {...}, image, render_w, render_h }
+unreal_adapter.cache = {}
+function unreal_adapter.clear_cache() unreal_adapter.cache = {} end
+
 function unreal_adapter.read_viewport()
   local w = call("wl_get_screen_width")
   local h = call("wl_get_screen_height")
@@ -1580,10 +1661,10 @@ function unreal_adapter.read_camera()
            rotation = { roll = r.x, pitch = r.y, yaw = r.z } }
 end
 
-function unreal_adapter.read_points(names)
+function unreal_adapter.read_points(names, opts)
   local pts = {}
   for i = 1, #names do
-    local o, fe = unreal_adapter.find(names[i])
+    local o, fe = unreal_adapter.find_point(names[i], opts)
     if fe then return err("engine_error", "wl_get_object('" .. tostring(names[i]) .. "'): " .. fe) end
     if not o then return err("invalid_points", "object '" .. tostring(names[i]) .. "' not found") end
     local p, pe = call("wl_get_object_position", o)
@@ -1635,25 +1716,41 @@ function unreal_adapter.write_and_verify(obj, params)
   return true
 end
 
-local function get_or_spawn(prop, name)
-  local o = unreal_adapter.find(name)
+-- Finds `name` below `layer` or spawns it (spawned props start at the root;
+-- the caller parents them). Returns obj, spawned.
+local function get_or_spawn(prop, name, layer)
+  local o = unreal_adapter.find_below(name, layer)
   if o then return o, false end
   o = call("wl_editor_spawn_prop", prop, name)
-  if not o then return nil, true end
+  if not o then return nil, false end
   return o, true
 end
 
--- Makes sure the nested chain of n boxes + image exists with the right parents.
--- Returns { boxes = {...}, image = obj } or nil, err.
-function unreal_adapter.ensure_chain(prefix, n)
+local function cached_chain(key, n)
+  local c = unreal_adapter.cache[key]
+  if not c or #c.boxes ~= n then return nil end
+  if not unreal_adapter.is_valid(c.layer) or not unreal_adapter.is_valid(c.image) then return nil end
+  for i = 1, n do
+    if not unreal_adapter.is_valid(c.boxes[i]) then return nil end
+  end
+  return c
+end
+
+-- Makes sure the nested chain of n boxes + render target exists with the right
+-- parents below the portal's layer (spawning the layer if it was deleted).
+-- opts = { layer = "Portal UI Layer" }. Returns chain table or nil, err.
+function unreal_adapter.ensure_chain(prefix, n, opts)
   local cfg = unreal_adapter.config
-  local layer, le = unreal_adapter.find(cfg.layer_name)
-  if le then return err("engine_error", "wl_get_object('" .. cfg.layer_name .. "'): " .. le) end
-  if not layer then return err("missing_layer", "UI Layer '" .. cfg.layer_name .. "' not found") end
+  local layer, lname = unreal_adapter.get_layer(opts, true)
+  if not layer then return nil, lname end
+  local key = lname .. "|" .. prefix
+  local c = cached_chain(key, n)
+  if c and c.layer == layer then return c end
+
   local parent = layer
   local boxes = {}
   for i = 1, n do
-    local b = get_or_spawn(cfg.box_prop, prefix .. i)
+    local b = get_or_spawn(cfg.box_prop, prefix .. i, layer)
     if not b then return err("spawn_quota", "could not spawn " .. prefix .. i .. "; run again next frame") end
     if call("wl_get_object_parent", b) ~= parent then call("wl_set_object_parent", b, parent) end
     call("wl_set_object_integer_option", b, "HorizontalAlignment", cfg.box_alignment)
@@ -1661,28 +1758,39 @@ function unreal_adapter.ensure_chain(prefix, n)
     boxes[i] = b
     parent = b
   end
-  local img = get_or_spawn(cfg.image_prop, prefix .. "IMG")
+  local img, spawned = get_or_spawn(cfg.image_prop, prefix .. "IMG", layer)
   if not img then return err("spawn_quota", "could not spawn " .. prefix .. "IMG; run again next frame") end
   if call("wl_get_object_parent", img) ~= parent then call("wl_set_object_parent", img, parent) end
   call("wl_set_object_integer_option", img, "HorizontalAlignment", cfg.image_alignment)
   call("wl_set_object_integer_option", img, "VerticalAlignment", cfg.image_alignment)
-  -- surplus boxes from an earlier, longer chain are removed
+  local chain = { boxes = boxes, image = img, layer = layer, layer_name = lname }
+  if spawned then
+    -- a new render target starts with the screen size (TASKS 2026-12-04 #6)
+    local vp = unreal_adapter.read_viewport()
+    if vector.is_finite(vp.width) and vector.is_finite(vp.height) then
+      unreal_adapter.set_render_size(img, vp.width, vp.height)
+      chain.render_w, chain.render_h = math.floor(vp.width + 0.5), math.floor(vp.height + 0.5)
+    end
+  end
+  -- surplus boxes from an earlier, longer chain are removed (only below this layer)
   local k = n + 1
-  while true do
-    local extra = unreal_adapter.find(prefix .. k)
+  while k <= n + 256 do
+    local extra = unreal_adapter.find_below(prefix .. k, layer)
     if not extra then break end
     call("wl_editor_delete_object", extra)
     k = k + 1
   end
-  return { boxes = boxes, image = img, layer = layer }
+  unreal_adapter.cache[key] = chain
+  return chain
 end
 
--- Applies a main.solve result. opts = { prefix = "PRJ_", color = {r,g,b,a}, verify = true }
+-- Applies a main.solve result.
+-- opts = { layer = "Portal UI Layer", prefix = "PRJ_", color = {r,g,b,a}, verify = true }
 function unreal_adapter.apply_chain(result, opts)
   opts = opts or {}
   local cfg = unreal_adapter.config
   local prefix = opts.prefix or "PRJ_"
-  local chain, e = unreal_adapter.ensure_chain(prefix, #result.frames)
+  local chain, e = unreal_adapter.ensure_chain(prefix, #result.frames, opts)
   if not chain then return false, e end
   local write = (opts.verify == false) and unreal_adapter.write_params or unreal_adapter.write_and_verify
   for i = 1, #result.frames do
@@ -1692,10 +1800,17 @@ function unreal_adapter.apply_chain(result, opts)
   local ok, we = write(chain.image, result.image.params)
   if not ok then we.message = prefix .. "IMG: " .. we.message; return false, we end
   if cfg.set_image_size then
-    unreal_adapter.set_render_size(chain.image, result.image.width, result.image.height)
+    local w, h = math.floor(result.image.width + 0.5), math.floor(result.image.height + 0.5)
+    if chain.render_w ~= w or chain.render_h ~= h then
+      unreal_adapter.set_render_size(chain.image, w, h)
+      chain.render_w, chain.render_h = w, h
+    end
   end
   unreal_adapter.style_image(chain.image, opts)
-  unreal_adapter.set_chain_visible(prefix, true)
+  if chain.hidden ~= false then
+    call("wl_set_object_visibility", chain.boxes[1] or chain.image, true, true)
+    chain.hidden = false
+  end
   return true, chain
 end
 
@@ -1706,12 +1821,16 @@ function unreal_adapter.set_render_size(obj, w, h)
 end
 
 -- Shows or hides the whole chain (first box and everything under it).
--- Returns true if a chain object was found.
-function unreal_adapter.set_chain_visible(prefix, visible)
+-- opts = { layer = ... }. Returns true if a chain object was found.
+function unreal_adapter.set_chain_visible(prefix, visible, opts)
   prefix = prefix or "PRJ_"
-  local root = unreal_adapter.find(prefix .. "1") or unreal_adapter.find(prefix .. "IMG")
+  local layer, lname = unreal_adapter.get_layer(opts, false)
+  if not layer then return false end
+  local root = unreal_adapter.find_below(prefix .. "1", layer) or unreal_adapter.find_below(prefix .. "IMG", layer)
   if not root then return false end
   call("wl_set_object_visibility", root, visible, true)
+  local c = unreal_adapter.cache[lname .. "|" .. prefix]
+  if c then c.hidden = not visible end
   return true
 end
 
@@ -1750,25 +1869,34 @@ function unreal_adapter.restore_image(opts)
   opts = opts or {}
   if opts.api then unreal_adapter.set_api(opts.api) end
   local cfg = unreal_adapter.config
+  -- the layer is optional here (hand-built hierarchies): without it names are global
+  local layer = unreal_adapter.get_layer(opts, false)
+  local function lookup(name) return unreal_adapter.find_below(name, layer) end
   local names = opts.boxes
   if not names then
     names = {}
     local prefix = opts.prefix or "PRJ_"
     local k = 1
-    while unreal_adapter.find(prefix .. k) do names[k] = prefix .. k; k = k + 1 end
+    while lookup(prefix .. k) do names[k] = prefix .. k; k = k + 1 end
   end
   local boxes, params = {}, {}
   for i = 1, #names do
-    local b = unreal_adapter.find(names[i])
+    local b = lookup(names[i])
     if not b then return false, { code = "missing_box", message = "box '" .. tostring(names[i]) .. "' not found" } end
     boxes[i] = b
     params[i] = unreal_adapter.read_params(b)
   end
-  local parent = boxes[#boxes] or unreal_adapter.find(cfg.layer_name)
+  local parent = boxes[#boxes] or layer
   if not parent then return false, { code = "missing_layer", message = "no parent for the image" } end
   local image_name = opts.image or ((opts.prefix or "PRJ_") .. "IMG")
-  local img = get_or_spawn(cfg.image_prop, image_name)
+  local img, spawned = get_or_spawn(cfg.image_prop, image_name, layer)
   if not img then return false, { code = "spawn_quota", message = "could not spawn " .. image_name } end
+  if spawned then
+    local vp0 = unreal_adapter.read_viewport()
+    if vector.is_finite(vp0.width) and vector.is_finite(vp0.height) then
+      unreal_adapter.set_render_size(img, vp0.width, vp0.height)
+    end
+  end
   if call("wl_get_object_parent", img) ~= parent then call("wl_set_object_parent", img, parent) end
   call("wl_set_object_integer_option", img, "HorizontalAlignment", cfg.image_alignment)
   call("wl_set_object_integer_option", img, "VerticalAlignment", cfg.image_alignment)
@@ -1792,19 +1920,31 @@ function unreal_adapter.restore_image(opts)
   return true, res
 end
 
--- Removes the chain (boxes and image).
-function unreal_adapter.remove_chain(prefix)
+-- Removes the chain (boxes and render target) below the portal's layer.
+-- opts = { layer = ..., remove_layer = false }
+function unreal_adapter.remove_chain(prefix, opts)
   prefix = prefix or "PRJ_"
   local removed = 0
-  local img = unreal_adapter.find(prefix .. "IMG")
+  local layer, lname = unreal_adapter.get_layer(opts, false)
+  if not layer then return 0 end
+  unreal_adapter.cache[lname .. "|" .. prefix] = nil
+  local img = unreal_adapter.find_below(prefix .. "IMG", layer)
   if img then call("wl_editor_delete_object", img); removed = removed + 1 end
+  local found = {}
   local k = 1
-  while true do
-    local b = unreal_adapter.find(prefix .. k)
+  while k <= 256 do
+    local b = unreal_adapter.find_below(prefix .. k, layer)
     if not b then break end
-    call("wl_editor_delete_object", b)
-    removed = removed + 1
+    found[#found + 1] = b
     k = k + 1
+  end
+  for i = #found, 1, -1 do  -- deepest first
+    call("wl_editor_delete_object", found[i])
+    removed = removed + 1
+  end
+  if opts and opts.remove_layer then
+    call("wl_editor_delete_object", layer)
+    removed = removed + 1
   end
   return removed
 end
@@ -1857,9 +1997,10 @@ function main.reconstruct(result)
 end
 
 -- input = {
---   points     = { p1, p2, p3, p4 }  world positions ({x,y,z} or {1,2,3})
+--   points     = { p1, p2, ..., pN }  N >= 3 coplanar points of a convex polygon,
+--                world positions ({x,y,z} or {1,2,3}), any order
 --   camera     = { position = ..., rotation = {pitch, yaw, roll} } or forward/up
---   projection = { type = "perspective", fov_deg = 90, fov_y_deg = nil, near = 10, far = nil }
+--   projection = { type = "perspective", fov_deg = 90, fov_y_deg = nil, near = 0.01, far = nil }
 --                | { type = "orthographic", width = ..., near = 0, far = nil }
 --   viewport   = { width = 1920, height = 1080 }
 --   options    = { margin = 4, pairing = "best"|"adjacent", skip_border_edges = true,
@@ -1871,7 +2012,7 @@ function main.solve(input)
   local vp = input.viewport
 
   -- 1. projection with homogeneous clipping
-  local proj, e = projection.project_rect(input.points, input.camera, input.projection, vp)
+  local proj, e = projection.project_polygon(input.points, input.camera, input.projection, vp)
   if not proj then return fail("projection", e) end
   local poly = proj.polygon
 
@@ -1917,6 +2058,7 @@ function main.solve(input)
       strips = #info.strips,
       input_order = proj.input.order,
       is_rectangle = proj.input.is_rectangle,
+      point_count = proj.input.count,
       max_corner_error = sol.max_corner_error,
     },
   }
@@ -1971,8 +2113,31 @@ function main.apply(result, adapter, opts)
   return adapter.apply_chain(result, opts)
 end
 
--- In-game convenience. opts = { api = _G, point_names = {...}, projection = {...},
---   prefix = "PRJ_", color = {r,g,b,a}, options = {...} }
+-- Point objects for run_in_game: explicit names, or point_001, point_002, ...
+-- for as long as they exist (so 3, 5, 6 ... points work without listing them).
+local function discover_points(adapter, opts)
+  if opts.point_names then return opts.point_names end
+  local prefix = opts.point_prefix or "point_"
+  local names = {}
+  for k = 1, projection.MAX_POINTS do
+    local name = prefix .. string.format("%03d", k)
+    if not adapter.find_point(name, opts) then break end
+    names[k] = name
+  end
+  return names
+end
+
+-- In-game convenience.
+-- opts = {
+--   api          = _G,                 game functions of the calling prop (optional)
+--   layer        = "Portal UI Layer",  UI layer of THIS portal; found or spawned (UILayer)
+--   prefix       = "PRJ_",             box / render target names, searched only below the layer
+--   point_names  = {...}               or automatic point_001, point_002, ... (N >= 3)
+--   point_prefix = "point_",           for the automatic search
+--   points_parent = "My Portal",       optional: search the points only below this object
+--   projection   = { type = "perspective", fov_deg = 90, near = 0.01 },
+--   options      = {...}, color, image_options, verify
+-- }
 function main.run_in_game(opts)
   local adapter = require("unreal_adapter")
   opts = opts or {}
@@ -1986,12 +2151,18 @@ function main.run_in_game(opts)
     return fail("input", { code = "missing_game_functions",
       message = "not reachable from the bundle: " .. list .. " (call with api = _G)" })
   end
-  local points, pe = adapter.read_points(opts.point_names or { "point_001", "point_002", "point_003", "point_004" })
+  local names = discover_points(adapter, opts)
+  if #names < 3 then
+    return fail("input", { code = "invalid_points",
+      message = "at least 3 point objects are required, found " .. #names ..
+        " (" .. (opts.point_prefix or "point_") .. "001 ...)" })
+  end
+  local points, pe = adapter.read_points(names, opts)
   if not points then return fail("input", pe) end
   local input = {
     points = points,
     camera = adapter.read_camera(),
-    projection = opts.projection or { type = "perspective", fov_deg = 90, near = 10 },
+    projection = opts.projection or { type = "perspective", fov_deg = 90, near = projection.DEFAULT_NEAR },
     viewport = adapter.read_viewport(),
     options = opts.options,
   }
@@ -1999,15 +2170,20 @@ function main.run_in_game(opts)
   if input.options.model == nil then input.options.model = {} end
   if input.options.model.root == nil then input.options.model.root = adapter.root_transform() end
   local result = main.solve(input)
+  result.point_names = names
   if result.status ~= "ok" then
     -- all points behind the view: hide the chain instead of leaving a stale picture
     if result.code == "not_visible" and result.behind_camera == #points then
-      result.hidden = adapter.set_chain_visible(opts.prefix or "PRJ_", false)
+      result.hidden = adapter.set_chain_visible(opts.prefix or "PRJ_", false, opts)
     end
     return result
   end
   local ok, ae = main.apply(result, adapter, opts)
-  if not ok then return fail("apply", ae) end
+  if not ok then
+    local f = fail("apply", ae)
+    f.point_names = names
+    return f
+  end
   return result
 end
 

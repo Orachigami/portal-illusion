@@ -247,7 +247,9 @@ test("errors: invalid input is reported, never NaN", function()
   end
   local nanp = { { x = 0 / 0, y = 0, z = 0 }, good[2], good[3], good[4] }
   check(code(nanp, cam, pr) == "invalid_points", "NaN point")
-  check(code({ good[1], good[2], good[3] }, cam, pr) == "invalid_points", "3 points")
+  check(code({ good[1], good[2] }, cam, pr) == "invalid_points", "2 points")
+  check(code({ good[1], good[2], good[3] }, cam, pr) == "ok", "3 points are a valid polygon")
+  check(code({ good[1], good[2], good[3], good[4], { x = 100, y = 0, z = 2 } }, cam, pr) == "invalid_points", "point inside: not convex")
   check(code({ good[1], good[1], good[3], good[4] }, cam, pr) == "invalid_points", "duplicate point")
   check(code({ good[1], good[2], good[3], { x = 150, y = -10, z = -10 } }, cam, pr) == "invalid_points", "non-planar")
   check(code(good, cam, { type = "perspective", fov_deg = 0 }) == "invalid_camera", "fov 0")
@@ -499,14 +501,14 @@ test("end to end: special cases (screen crossing, near plane, orthographic, 8-go
         check(on == 2, c.name .. ": near-plane edge at x = " .. c.near_edge_x)
       end
       if c.reference then
-        -- regression against the live-session vertices recorded in NOTES.md
+        -- regression against the vertices recorded in the live session
         local worst = 0
         for _, rv in ipairs(c.reference) do
           local best = math.huge
           for _, p in ipairs(res.polygon) do best = math.min(best, vector.dist2(p, { x = rv[1], y = rv[2] })) end
           worst = math.max(worst, best)
         end
-        check(worst <= CORNER_TOL, string.format("%s: max distance to NOTES vertices %.3f px", c.name, worst))
+        check(worst <= CORNER_TOL, string.format("%s: max distance to live vertices %.3f px", c.name, worst))
       end
       if c.expect_vertices then
         check(res.vertex_count == c.expect_vertices, string.format("%s: %d vertices, want %d", c.name, res.vertex_count, c.expect_vertices))
@@ -547,7 +549,7 @@ test("adapter: applies chain with parents, options and read-back (fake engine)",
     check(o ~= nil, "box " .. i .. " exists")
     if o then
       check(o.prop == "UIVerticalBox", "box prop type")
-      local want_parent = (i == 1) and fake.objects["UI Layer"] or fake.objects["T_" .. (i - 1)]
+      local want_parent = (i == 1) and fake.objects["Portal UI Layer"] or fake.objects["T_" .. (i - 1)]
       check(o.parent == want_parent, "box " .. i .. " parent")
       near(o.float.XScale, res.frames[i].params.XScale, 1e-12, "XScale written")
       near(o.float.RotationOffset, res.frames[i].params.RotationOffset, 1e-12, "RotationOffset written")
@@ -808,6 +810,262 @@ test("adapter: chain hidden when all points are behind the view, shown again lat
   for n, p in pairs(front) do fake.objects[n].pos = { x = p.x, y = p.y + 5000, z = p.z } end
   local r4 = main.run_in_game({ api = fake.api, projection = proj })
   check(r4.code == "not_visible" and r4.hidden == nil and fake.objects["PRJ_1"].visible == true, "outside frustum sideways is not 'behind'")
+  unreal_adapter.set_api(nil)
+end)
+
+
+-- ================================================= 2026-12-04 tasks
+
+-- ground truth by ray casting: pixel ray hits the polygon plane at t > 0 inside the polygon
+local function ray_truth(points3, cam, proj, x, y)
+  local B = projection.camera_basis(cam)
+  local P = projection.build(proj, { width = VW, height = VH })
+  local nx, ny = x / VW * 2 - 1, 1 - y / VH * 2
+  local d = vector.add3(B.f, vector.add3(vector.scale3(B.r, nx / P.kx), vector.scale3(B.u, ny / P.ky)))
+  local ordered, info = projection.validate_points(points3)
+  local nrm = info.normal
+  local den = vector.dot3(d, nrm)
+  if abs(den) < 1e-12 then return false end
+  local t = vector.dot3(vector.sub3(info.centroid, B.pos), nrm) / den
+  if t <= 0 then return false end
+  local h = vector.add3(B.pos, vector.scale3(d, t))
+  local n = #ordered
+  for i = 1, n do
+    local a, b = ordered[i], ordered[i % n + 1]
+    if vector.dot3(vector.cross3(vector.sub3(b, a), vector.sub3(h, a)), nrm) < 0 then return false end
+  end
+  return true
+end
+
+local function inside2(poly, x, y)
+  if #poly < 3 then return false end
+  for i = 1, #poly do
+    local a, b = poly[i], poly[i % #poly + 1]
+    if (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x) < 0 then return false end
+  end
+  return true
+end
+
+local function coverage_mismatch(pts, cam, proj)
+  local r = main.solve({ points = pts, camera = cam, projection = proj, viewport = { width = VW, height = VH } })
+  if r.status ~= "ok" then return nil, r end
+  local reg = polygon.normalize((main.reconstruct(r))) or {}
+  local bad, tot, cover = 0, 0, 0
+  for y = 7, VH, 15 do
+    for x = 7, VW, 15 do
+      local a = ray_truth(pts, cam, { type = "perspective", fov_deg = proj.fov_deg or 90, near = 1 }, x, y)
+      local b = inside2(reg, x, y)
+      tot = tot + 1
+      if a then cover = cover + 1 end
+      if a ~= b then
+        -- samples within 1 px of an edge are not counted (sampling noise)
+        local close = false
+        for i = 1, #reg do
+          local p, q = reg[i], reg[i % #reg + 1]
+          local ex, ey = q.x - p.x, q.y - p.y
+          local l = math.sqrt(ex * ex + ey * ey)
+          if l > 0 and abs(ex * (y - p.y) - ey * (x - p.x)) / l < 1 then close = true end
+        end
+        if not close then bad = bad + 1 end
+      end
+    end
+  end
+  return bad / tot, r, cover / tot
+end
+
+test("task 1: camera a few cm from the portal plane next to a corner, 3 points behind", function()
+  -- vertical portal in plane x = 300, corner (300,0,0); camera close to it, looking away from the portal body
+  local pts = { { x = 300, y = 0, z = 0 }, { x = 300, y = 200, z = 0 }, { x = 300, y = 200, z = 200 }, { x = 300, y = 0, z = 200 } }
+  local worst_new, worst_old = 0, 0
+  for _, dist in ipairs({ 0.5, 3, 8, 30 }) do
+    for _, ang in ipairs({ { -35, -60, 0 }, { -20, -80, 15 }, { -50, -40, -10 } }) do
+      local cam = { position = { x = 300 - dist, y = 15, z = 15 }, rotation = { pitch = ang[1], yaw = ang[2], roll = ang[3] } }
+      local B = projection.camera_basis(cam)
+      local behind = 0
+      for i = 1, 4 do if projection.to_view(B, pts[i]).z <= 0 then behind = behind + 1 end end
+      local m, r, cover = coverage_mismatch(pts, cam, { type = "perspective", fov_deg = 90 })
+      if m == nil then
+        -- not visible must mean the ray casting sees nothing either
+        local hits = 0
+        for y = 7, VH, 15 do for x = 7, VW, 15 do
+          if ray_truth(pts, cam, { type = "perspective", fov_deg = 90, near = 1 }, x, y) then hits = hits + 1 end
+        end end
+        check(r.code == "not_visible" and hits == 0, string.format("dist %.1f: %s, ray hits %d", dist, tostring(r.code), hits))
+      end
+      if m then
+        if m > worst_new then worst_new = m end
+        check(m < 0.001, string.format("dist %.1f angles %d/%d/%d: %d behind, covers %.1f%%, mismatch %.3f%%",
+          dist, ang[1], ang[2], ang[3], behind, 100 * cover, 100 * m))
+      end
+      local mo = coverage_mismatch(pts, cam, { type = "perspective", fov_deg = 90, near = 10 })
+      if mo and mo > worst_old then worst_old = mo end
+    end
+  end
+  check(worst_old > 0.1, string.format("old near = 10 reproduces the bug (worst mismatch %.1f%%)", 100 * worst_old))
+  print(string.format("    (portal corner: worst mismatch %.3f%% with default near %.2g, %.1f%% with near 10)",
+    100 * worst_new, projection.DEFAULT_NEAR, 100 * worst_old))
+end)
+
+local function regular_ngon(n, cx, size, phase)
+  local pts = {}
+  for k = 1, n do
+    local a = 2 * math.pi * (k - 1) / n + (phase or 0)
+    pts[k] = { x = cx, y = size * math.cos(a), z = size * math.sin(a) * 0.8 }
+  end
+  return pts
+end
+
+test("task 2: N >= 3 points (3, 5, 6, 8, 12) solve exactly, any order", function()
+  local rng = cases.rng(4242)
+  local counts, worst, max_frames = 0, 0, {}
+  for _, n in ipairs({ 3, 5, 6, 8, 12 }) do
+    max_frames[n] = 0
+    for trial = 1, 40 do
+      local pts = regular_ngon(n, 0, 60 + 200 * rng(), rng() * 6)
+      -- random rigid placement in front of / around the camera
+      local yaw, pitch, dist = rng() * 360, (rng() - 0.5) * 120, 40 + 400 * rng()
+      local cam = { position = { x = -dist, y = (rng() - 0.5) * 300, z = (rng() - 0.5) * 300 },
+                    rotation = { pitch = (rng() - 0.5) * 60, yaw = (rng() - 0.5) * 80, roll = (rng() - 0.5) * 40 } }
+      -- shuffle the input order
+      for i = #pts, 2, -1 do local j = 1 + math.floor(rng() * i); pts[i], pts[j] = pts[j], pts[i] end
+      local r = main.solve({ points = pts, camera = cam, projection = { type = "perspective", fov_deg = 90 },
+                             viewport = { width = VW, height = VH } })
+      if r.status == "ok" then
+        counts = counts + 1
+        if r.verification.max_vertex_distance > worst then worst = r.verification.max_vertex_distance end
+        if r.frame_count > max_frames[n] then max_frames[n] = r.frame_count end
+        check(r.diagnostics.point_count == n, "point count reported")
+        if trial <= 8 then
+          local m = coverage_mismatch(pts, cam, { type = "perspective", fov_deg = 90 })
+          check(m and m < 0.001, string.format("%d-gon trial %d matches ray casting (%.3f%%)", n, trial, 100 * (m or 1)))
+        end
+      else
+        check(r.code == "not_visible" or r.code == "degenerate_polygon", n .. "-gon: only 'not visible' may fail, got " .. tostring(r.code))
+      end
+    end
+  end
+  check(counts > 120, "most random N-gons visible (" .. counts .. ")")
+  check(worst <= main.VERIFY_TOL, string.format("worst vertex error %.2g px", worst))
+  print(string.format("    (N-gons: %d solved, max frames 3:%d 5:%d 6:%d 8:%d 12:%d, worst %.1e px)",
+    counts, max_frames[3], max_frames[5], max_frames[6], max_frames[8], max_frames[12], worst))
+end)
+
+local function fake_with_ngon(n, layer_parent)
+  local fake = cases.fake_engine()
+  local pts = regular_ngon(n, 300, 80, 0.3)
+  for k = 1, n do
+    local o = fake.api.wl_editor_spawn_prop("Point", string.format("point_%03d", k)); o.pos = pts[k]
+    if layer_parent then o.parent = layer_parent end
+  end
+  fake.api.wl_get_object_position = function(o) return o.pos end
+  fake.api.wl_get_camera_position = function() return { x = 0, y = 0, z = 0 } end
+  fake.api.wl_get_camera_rotation = function() return { x = 0, y = 0, z = 0 } end
+  return fake
+end
+
+local function chain_ok(fake, layer_name, prefix, frames)
+  local layer = fake.objects[layer_name]
+  if not layer then return false, "no layer" end
+  local parent = layer
+  for i = 1, frames do
+    local b = fake.api.wl_get_object_below(prefix .. i, layer)
+    if not b or b.parent ~= parent then return false, "box " .. i end
+    parent = b
+  end
+  local img = fake.api.wl_get_object_below(prefix .. "IMG", layer)
+  if not img or img.parent ~= parent then return false, "image" end
+  if fake.api.wl_get_object_below(prefix .. (frames + 1), layer) then return false, "surplus box" end
+  return true
+end
+
+test("task 2: run_in_game finds point_001..point_00N and resizes the chain", function()
+  unreal_adapter.clear_cache()
+  local fake = fake_with_ngon(8)
+  local r = main.run_in_game({ api = fake.api })
+  check(r.status == "ok", "8 points solved: " .. tostring(r.code) .. " " .. tostring(r.message))
+  check(#r.point_names == 8, "8 points discovered")
+  check(chain_ok(fake, "Portal UI Layer", "PRJ_", r.frame_count), "chain built for 8 points")
+  local frames8, spawned8 = r.frame_count, fake.spawned
+  -- remove points 4..8: a triangle is left
+  for k = 4, 8 do fake.api.wl_editor_delete_object(fake.objects[string.format("point_%03d", k)]) end
+  local r3 = main.run_in_game({ api = fake.api })
+  check(r3.status == "ok" and #r3.point_names == 3, "triangle solved")
+  check(chain_ok(fake, "Portal UI Layer", "PRJ_", r3.frame_count), "chain shrunk to " .. r3.frame_count .. " boxes")
+  check(r3.frame_count <= frames8, "fewer or equal boxes for the triangle")
+  check(fake.spawned == spawned8, "objects reused, nothing spawned")
+  -- 2 points: clear error
+  fake.api.wl_editor_delete_object(fake.objects["point_003"])
+  local r2 = main.run_in_game({ api = fake.api })
+  check(r2.status == "error" and r2.code == "invalid_points", "2 points rejected")
+  unreal_adapter.set_api(nil)
+end)
+
+test("task 3: deleted portal layer is spawned again with the whole chain", function()
+  for _, cascade in ipairs({ true, false }) do
+    unreal_adapter.clear_cache()
+    local fake = fake_with_ngon(4)
+    fake.cascade = cascade
+    local r = main.run_in_game({ api = fake.api })
+    check(r.status == "ok", "first run")
+    local layer1 = fake.objects["Portal UI Layer"]
+    check(layer1 and layer1.prop == "UILayer", "layer spawned as UILayer named 'Portal UI Layer'")
+    fake.api.wl_editor_delete_object(layer1)
+    local r2 = main.run_in_game({ api = fake.api })
+    check(r2.status == "ok", "run after the layer was deleted (cascade " .. tostring(cascade) .. ")")
+    local layer2 = fake.objects["Portal UI Layer"]
+    check(layer2 and layer2 ~= layer1 and not layer2.deleted, "new layer")
+    check(chain_ok(fake, "Portal UI Layer", "PRJ_", r2.frame_count), "whole chain rebuilt under the new layer")
+  end
+  unreal_adapter.set_api(nil)
+end)
+
+test("task 3: two portals with their own layers and the same prefix", function()
+  unreal_adapter.clear_cache()
+  local fake = cases.fake_engine()
+  fake.api.wl_get_object_position = function(o) return o.pos end
+  fake.api.wl_get_camera_position = function() return { x = 0, y = 0, z = 0 } end
+  fake.api.wl_get_camera_rotation = function() return { x = 0, y = 0, z = 0 } end
+  -- both portals use the names point_001 ... below their own parent object
+  local ga = fake.api.wl_editor_spawn_prop("Group", "Portal A points")
+  local pa = regular_ngon(4, 300, 80, 0.3)
+  for k = 1, 4 do
+    local o = fake.new("Point", string.format("point_%03d", k)); o.pos = pa[k]; o.parent = ga
+  end
+  local group = fake.api.wl_editor_spawn_prop("Group", "Portal B points")
+  local pb = regular_ngon(6, 250, 60, 0)
+  for k = 1, 6 do
+    local o = fake.new("Point", string.format("point_%03d", k)); o.pos = pb[k]; o.parent = group
+  end
+  local ra = main.run_in_game({ api = fake.api, layer = "Portal A", points_parent = "Portal A points" })
+  local rb = main.run_in_game({ api = fake.api, layer = "Portal B", points_parent = "Portal B points" })
+  check(ra.status == "ok" and rb.status == "ok", "both portals solved")
+  check(#ra.point_names == 4 and #rb.point_names == 6, "each portal found its own points (4 and 6) below its parent")
+  check(chain_ok(fake, "Portal A", "PRJ_", ra.frame_count), "portal A chain below its layer")
+  check(chain_ok(fake, "Portal B", "PRJ_", rb.frame_count), "portal B chain below its layer")
+  local a1 = fake.api.wl_get_object_below("PRJ_1", fake.objects["Portal A"])
+  local b1 = fake.api.wl_get_object_below("PRJ_1", fake.objects["Portal B"])
+  check(a1 ~= b1, "same names, different objects")
+  -- hiding one portal does not hide the other
+  unreal_adapter.set_chain_visible("PRJ_", false, { layer = "Portal A" })
+  check(a1.visible == false and b1.visible ~= false, "hide is per layer")
+  check(unreal_adapter.remove_chain("PRJ_", { layer = "Portal A" }) == ra.frame_count + 1, "remove only portal A")
+  check(chain_ok(fake, "Portal B", "PRJ_", rb.frame_count), "portal B untouched")
+  unreal_adapter.set_api(nil)
+end)
+
+test("task 6: a new UIRenderTarget gets RenderWidth/RenderHeight = screen size at creation", function()
+  unreal_adapter.clear_cache()
+  local fake = cases.fake_engine()
+  unreal_adapter.set_api(fake.api)
+  local chain = unreal_adapter.ensure_chain("RT_", 2, { layer = "Portal UI Layer" })
+  check(chain ~= nil, "chain created")
+  local img = fake.objects["RT_IMG"]
+  check(img and img.int.RenderWidth == VW and img.int.RenderHeight == VH, "screen size written on creation")
+  -- an existing render target is not reset on the next call
+  img.int.RenderWidth = 777
+  unreal_adapter.clear_cache()
+  unreal_adapter.ensure_chain("RT_", 2, { layer = "Portal UI Layer" })
+  check(img.int.RenderWidth == 777, "existing render target keeps its size")
   unreal_adapter.set_api(nil)
 end)
 
