@@ -61,3 +61,12 @@ Format: `- [x] <task>` (done) / `- [ ] <task>` (in progress or blocked, with a n
 ## 2026-12-03 23:32
 
 - [x] (Not related to the repository topic) Images: before.png (before filtering), after.png (after), params.png (possible image alterations); screenshots from a 3D world, some parameters may affect distant objects more or less. What parameters maximize similarity? Answer in IMAGE_TASK.md — done: see IMAGE_TASK.md. Color Grading Saturation ~1.1, Gamma ~0.93, Contrast ~1.05, Gain ~0.94, everything else unchanged; the remaining difference is a slight softening (not motion blur), not a distance effect.
+
+## 2026-12-04 16:32
+
+- [ ] 1. Fix the case when the plane partially goes behind the camera (look very close to one corner with the other 3 points behind the view): the cut becomes a triangle that does not fill the rest of the screen.
+- [ ] 2. Upscale the solution to N >= 3 points (5, 6, ...). Estimate the complexity against the current implementation; if similar, implement. Reuse existing objects: create the needed UI Vertical Boxes or remove the ones no longer needed.
+- [ ] 3. Check whether deleting UI Layer leaves it unrestored with the boxes. Search/create a UI layer with a more unique name like "Portal UI Layer". For several portals use wl_get_object_below to search only inside a unique parent, or pass the UI Layer object name to run_in_game.
+- [ ] 4. Portal visibility (player behind a wall looking towards the portal): raytracing towards the points vs a trigger zone to hide/unhide. Give an opinion.
+- [ ] 5. README "Not verified yet: the real render (TASK 10.4)" is out of date (tested live, works with FOV 90). NOTES.md is no longer needed, so remove the mentions of it from README.
+- [ ] 6. Initialize RenderWidth and RenderHeight with the screen size when the UIRenderTarget is created.
