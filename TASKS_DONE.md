@@ -122,3 +122,9 @@ Format: `- [x] <task>` (done) / `- [ ] <task>` (in progress or blocked, with a n
     when the value changes, not every frame. An existing render target keeps its size. Tested on the fake engine.
 - Common: tests 7307/0 (`docs/test_results.txt`), bundle rebuilt (`dist/game_bundle.lua`), sandbox check passed,
   examples regenerated. Not verified in the game yet.
+
+## 2026-12-04 17:32
+
+- [ ] 1. Refactoring: do not look up game functions by string name; the global context is shared, so call the actual functions.
+- [ ] 2. Refactoring notice: vector.v2/add2/sub2/scale2/dot2/cross2/len2/norm2 match wl_make_vector / wl_vector_add / wl_vector_subtract / wl_vector_multiply / wl_vector_dot / wl_vector_cross / wl_vector_length / wl_vector_normalize (z = 0 for 2D); same for 3D. Own implementations may stay as mocks for tests.
+- [ ] 3. Passing api = _G is redundant: the global context is shared between all scripts in the game.
