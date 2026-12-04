@@ -1,0 +1,1 @@
+I've tested game_bundle.lua on 1920x1080 and it worked perfectly. However when resolution is set to 1699x900 or 2550x1440 then the frame drifts away on increasing distance.
