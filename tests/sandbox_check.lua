@@ -35,7 +35,6 @@ for i = 1, #list do
   end
 end
 
-WF.unreal_adapter.set_api(fake.api)
 local r = WF.main.solve({ points = list[2].points, camera = list[2].camera, projection = list[2].projection,
                           viewport = { width = 1920, height = 1080 } })
 local ok, chain = WF.main.apply(r, WF.unreal_adapter, { prefix = "SB_" })

@@ -158,6 +158,42 @@ function cases.named_cases()
 end
 
 -- ------------------------------------------------------------ fake engine
+
+-- Removes every wl_* global (fake engine functions and vector mocks).
+function cases.uninstall()
+  local names = {}
+  for k in pairs(_G) do
+    if type(k) == "string" and k:sub(1, 3) == "wl_" then names[#names + 1] = k end
+  end
+  for i = 1, #names do _G[names[i]] = nil end
+end
+
+-- Game vector functions emulated with the pure-Lua implementation.
+-- round = optional function applied to every component/number result
+-- (for example float32 rounding, to see the effect of single precision).
+function cases.install_vector_mocks(round)
+  local L = vector.lua_impl
+  local r = round or function(x) return x end
+  local function V(v) return { x = r(v.x), y = r(v.y), z = r(v.z or 0) } end
+  local function Z(v) return { x = v.x, y = v.y, z = v.z or 0 } end
+  wl_make_vector = function(x, y, z) return V({ x = x, y = y, z = z }) end
+  wl_vector_add = function(a, b) return V(L.add3(Z(a), Z(b))) end
+  wl_vector_subtract = function(a, b) return V(L.sub3(Z(a), Z(b))) end
+  wl_vector_multiply = function(a, s) return V(L.scale3(Z(a), s)) end
+  wl_vector_dot = function(a, b) return r(L.dot3(Z(a), Z(b))) end
+  wl_vector_cross = function(a, b) return V(L.cross3(Z(a), Z(b))) end
+  wl_vector_length = function(a)
+    local v = Z(a)
+    return r(math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z))
+  end
+  wl_vector_normalize = function(a)
+    local v = Z(a)
+    local l = math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+    return V({ x = v.x / l, y = v.y / l, z = v.z / l })
+  end
+  wl_vector_distance = function(a, b) return wl_vector_length(L.sub3(Z(a), Z(b))) end
+  wl_vector_lerp = function(a, b, t) return V(L.lerp3(Z(a), Z(b), t)) end
+end
 function cases.fake_engine()
   -- objects[name] = latest live object with that name; fake.all = every object
   -- (names may repeat, as in the game). Deleting an object deletes its children.
@@ -179,7 +215,10 @@ function cases.fake_engine()
     return false
   end
   fake.new = new
-  local api = {}
+  -- the game functions are globals (the game's Lua context is shared), so the
+  -- fake engine installs its functions straight into _G; fake.api == _G
+  cases.uninstall()
+  local api = _G
   function api.wl_get_object(name) return objects[name] end
   function api.wl_get_object_below(name, parent)
     for i = 1, #all do

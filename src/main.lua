@@ -173,7 +173,6 @@ end
 
 -- In-game convenience.
 -- opts = {
---   api          = _G,                 game functions of the calling prop (optional)
 --   layer        = "Portal UI Layer",  UI layer of THIS portal; found or spawned (UILayer)
 --   prefix       = "PRJ_",             box / render target names, searched only below the layer
 --   point_names  = {...}               or automatic point_001, point_002, ... (N >= 3)
@@ -183,18 +182,16 @@ end
 --   options      = {...}, color, image_options, verify
 -- }
 function main.run_in_game(opts)
+  -- game functions raise Lua errors (for example a missing object option);
+  -- they come back as code "engine_error" instead of stopping the caller
+  local ok, r = pcall(main.run_in_game_unprotected, opts)
+  if ok then return r end
+  return fail("engine", { code = "engine_error", message = tostring(r) })
+end
+
+function main.run_in_game_unprotected(opts)
   local adapter = require("unreal_adapter")
   opts = opts or {}
-  -- game functions of the CALLING Lua prop (pass api = _G when the bundle was
-  -- executed in another prop)
-  if opts.api then adapter.set_api(opts.api) end
-  local missing = adapter.check_api()
-  if #missing > 0 then
-    local list = ""
-    for i = 1, #missing do list = list .. (i > 1 and ", " or "") .. missing[i] end
-    return fail("input", { code = "missing_game_functions",
-      message = "not reachable from the bundle: " .. list .. " (call with api = _G)" })
-  end
   local names = discover_points(adapter, opts)
   if #names < 3 then
     return fail("input", { code = "invalid_points",

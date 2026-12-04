@@ -539,7 +539,6 @@ end)
 
 test("adapter: applies chain with parents, options and read-back (fake engine)", function()
   local fake = cases.fake_engine()
-  unreal_adapter.set_api(fake.api)
   local res = solve_case(cases.named_cases()[1])
   check(res.status == "ok", "solved")
   local ok, chain = main.apply(res, unreal_adapter, { prefix = "T_" })
@@ -580,7 +579,7 @@ test("adapter: applies chain with parents, options and read-back (fake engine)",
   unreal_adapter.remove_chain("T_")
   local ok4, e4 = main.apply(res, unreal_adapter, { prefix = "T_" })
   check(not ok4 and e4.code == "spawn_quota", "spawn quota reported")
-  unreal_adapter.set_api(nil)
+  cases.uninstall()
 end)
 
 -- ======================================================== content image restore
@@ -690,7 +689,6 @@ end)
 
 test("image restore: adapter on a hand-built hierarchy (fake engine)", function()
   local fake = cases.fake_engine()
-  unreal_adapter.set_api(fake.api)
   local layer = fake.objects["UI Layer"]
   local a = fake.api.wl_editor_spawn_prop("UIVerticalBox", "Box A")
   local b = fake.api.wl_editor_spawn_prop("UIVerticalBox", "Box B")
@@ -714,11 +712,10 @@ test("image restore: adapter on a hand-built hierarchy (fake engine)", function(
   main.apply(r2, unreal_adapter, { prefix = "Q_" })
   local ok2, res2 = unreal_adapter.restore_image({ prefix = "Q_" })
   check(ok2 and math.abs(res2.params.XScale - r2.image.params.XScale) < 1e-9, "prefix form matches main.solve")
-  unreal_adapter.set_api(nil)
+  cases.uninstall()
 end)
 
-test("adapter: game functions from the caller (api = _G) and real error messages", function()
-  -- the bundle cannot see wl_*; the caller hands over its own table
+local function four_point_fake()
   local fake = cases.fake_engine()
   local pts = { point_001 = { x = 400, y = -120, z = -60 }, point_002 = { x = 460, y = 90, z = -40 },
                 point_003 = { x = 430, y = 100, z = 80 }, point_004 = { x = 370, y = -110, z = 60 } }
@@ -726,43 +723,106 @@ test("adapter: game functions from the caller (api = _G) and real error messages
   fake.api.wl_get_object_position = function(o) return o.pos end
   fake.api.wl_get_camera_position = function() return { x = 0, y = 0, z = 0 } end
   fake.api.wl_get_camera_rotation = function() return { x = 0, y = 0, z = 0 } end
-  unreal_adapter.set_api(nil)
-  local r0 = main.run_in_game({ projection = { type = "perspective", fov_deg = 90, near = 1 } })
-  check(r0.status == "error" and r0.code == "missing_game_functions", "missing functions reported, got " .. tostring(r0.code))
-  check(r0.message and r0.message:find("wl_get_object", 1, true) ~= nil, "message names the function")
-  local r1 = main.run_in_game({ api = fake.api, projection = { type = "perspective", fov_deg = 90, near = 1 } })
-  check(r1.status == "ok", "works with api = caller table: " .. tostring(r1.code) .. " " .. tostring(r1.message))
+  return fake
+end
+
+test("adapter: game functions are called directly as globals; engine errors are reported", function()
+  unreal_adapter.clear_cache()
+  local fake = four_point_fake()
+  check(fake.api == _G, "fake engine lives in the global context, like the game")
+  local r1 = main.run_in_game({ projection = { type = "perspective", fov_deg = 90, near = 1 } })
+  check(r1.status == "ok", "runs without any api option: " .. tostring(r1.code) .. " " .. tostring(r1.message))
   check(fake.objects["PRJ_IMG"] ~= nil, "chain applied")
-  -- an engine error is reported as such, not as "not found"
-  fake.api.wl_get_object = function() error("boom") end
-  local pts2, e = unreal_adapter.read_points({ "point_001" })
-  check(pts2 == nil and e.code == "engine_error" and e.message:find("boom", 1, true) ~= nil, "engine error surfaced")
-  unreal_adapter.set_api(nil)
+  -- an engine error is reported as engine_error with the original message
+  local real = wl_get_object_position
+  wl_get_object_position = function() error("boom") end
+  local r2 = main.run_in_game({ projection = { type = "perspective", fov_deg = 90, near = 1 } })
+  check(r2.status == "error" and r2.code == "engine_error" and r2.message:find("boom", 1, true) ~= nil,
+    "engine error surfaced: " .. tostring(r2.code) .. " " .. tostring(r2.message))
+  wl_get_object_position = real
+  -- a missing game function is an engine_error that names it
+  wl_get_ui_scale = nil
+  local r3 = main.run_in_game({ projection = { type = "perspective", fov_deg = 90, near = 1 } })
+  check(r3.status == "error" and r3.code == "engine_error" and r3.message:find("wl_get_ui_scale", 1, true) ~= nil,
+    "missing function named: " .. tostring(r3.message))
+  cases.uninstall()
 end)
 
 test("adapter: game functions bound as callable objects (not Lua functions)", function()
   -- in the game type(wl_get_object) is not "function" (C++ binding); emulate
   -- that with callable tables
-  local fake = cases.fake_engine()
-  local pts = { point_001 = { x = 400, y = -120, z = -60 }, point_002 = { x = 460, y = 90, z = -40 },
-                point_003 = { x = 430, y = 100, z = 80 }, point_004 = { x = 370, y = -110, z = 60 } }
-  for n, p in pairs(pts) do local o = fake.api.wl_editor_spawn_prop("Point", n); o.pos = p end
-  fake.api.wl_get_object_position = function(o) return o.pos end
-  fake.api.wl_get_camera_position = function() return { x = 0, y = 0, z = 0 } end
-  fake.api.wl_get_camera_rotation = function() return { x = 0, y = 0, z = 0 } end
-  local wrapped = {}
-  for k, f in pairs(fake.api) do
-    wrapped[k] = setmetatable({}, { __call = function(_, ...) return f(...) end })
+  unreal_adapter.clear_cache()
+  local fake = four_point_fake()
+  local names = {}
+  for k, f in pairs(_G) do
+    if type(k) == "string" and k:sub(1, 3) == "wl_" and type(f) == "function" then names[#names + 1] = k end
   end
-  check(type(wrapped.wl_get_object) ~= "function", "emulated binding is not a Lua function")
-  local r = main.run_in_game({ api = wrapped, projection = { type = "perspective", fov_deg = 90, near = 1 } })
+  for i = 1, #names do
+    local f = _G[names[i]]
+    _G[names[i]] = setmetatable({}, { __call = function(_, ...) return f(...) end })
+  end
+  check(type(wl_get_object) ~= "function", "emulated binding is not a Lua function")
+  local r = main.run_in_game({ projection = { type = "perspective", fov_deg = 90, near = 1 } })
   check(r.status == "ok", "callable objects accepted: " .. tostring(r.code) .. " " .. tostring(r.message))
   check(fake.objects["PRJ_IMG"] ~= nil, "chain applied through callable objects")
-  check(unreal_adapter.api_types():find("wl_get_object=table", 1, true) ~= nil, "api_types diagnostic")
-  unreal_adapter.set_api(nil)
+  cases.uninstall()
+end)
+
+test("vector: game wl_vector_* backend (mocked) gives the same results", function()
+  check(vector.using_game_functions == false, "Lua backend outside the game")
+  local list = cases.named_cases()
+  local function solve_all()
+    local out = {}
+    for i = 1, #list do
+      local c = list[i]
+      out[i] = main.solve({ points = c.points, camera = c.camera, projection = c.projection, viewport = { width = VW, height = VH } })
+    end
+    return out
+  end
+  local ref = solve_all()
+  cases.install_vector_mocks()
+  check(vector.use_game_functions(true) == true, "switched to the game functions")
+  local calls = 0
+  local add = wl_vector_subtract
+  wl_vector_subtract = function(a, b) calls = calls + 1; return add(a, b) end
+  local got = solve_all()
+  check(calls > 0, "game functions are really called (" .. calls .. " subtract calls)")
+  check(vector.cross2({ x = 1, y = 0 }, { x = 0, y = 1 }) == 1, "cross2 = z of the 3D cross")
+  check(vector.norm3({ x = 0, y = 0, z = 0 }) == nil, "zero vector is not normalized")
+  local worst = 0
+  for i = 1, #list do
+    check(got[i].status == ref[i].status and got[i].frame_count == ref[i].frame_count, list[i].name .. " same result")
+    if got[i].status == "ok" then
+      for k = 1, #ref[i].polygon do
+        local d = vector.lua_impl.dist2(got[i].polygon[k], ref[i].polygon[k])
+        if d > worst then worst = d end
+      end
+    end
+  end
+  check(worst < 1e-9, string.format("polygons identical (%.2g px)", worst))
+  -- single precision results (if the engine used floats): still within the 1e-3 px self-check?
+  local function f32(x)
+    if x == 0 or x ~= x or x == math.huge or x == -math.huge then return x end
+    local m, e = math.frexp(x)
+    return math.ldexp(math.floor(m * 16777216 + 0.5) / 16777216, e)
+  end
+  cases.install_vector_mocks(f32)
+  vector.use_game_functions(true)
+  local g32, ok32, worst32 = solve_all(), 0, 0
+  for i = 1, #list do
+    if g32[i].status == "ok" then
+      ok32 = ok32 + 1
+      if g32[i].verification.max_vertex_distance > worst32 then worst32 = g32[i].verification.max_vertex_distance end
+    end
+  end
+  print(string.format("    (float32 vector mocks: %d/%d scenes ok, worst self-check %.2g px)", ok32, #list, worst32))
+  check(ok32 == #list, "float32 vectors do not break any named scene")
+  cases.uninstall()
+  check(vector.use_game_functions(true) == false, "back to Lua when the game functions are gone")
 end)
 
 local function fake_with_points(pts)
+  unreal_adapter.clear_cache()
   local fake = cases.fake_engine()
   for n, p in pairs(pts) do local o = fake.api.wl_editor_spawn_prop("Point", n); o.pos = p end
   fake.api.wl_get_object_position = function(o) return o.pos end
@@ -774,7 +834,7 @@ end
 test("adapter: content layer is a UIRenderTarget with RenderWidth/RenderHeight, default color", function()
   local fake = fake_with_points({ point_001 = { x = 400, y = -120, z = -60 }, point_002 = { x = 460, y = 90, z = -40 },
                                   point_003 = { x = 430, y = 100, z = 80 }, point_004 = { x = 370, y = -110, z = 60 } })
-  local r = main.run_in_game({ api = fake.api, projection = { type = "perspective", fov_deg = 90, near = 1 },
+  local r = main.run_in_game({ projection = { type = "perspective", fov_deg = 90, near = 1 },
     image_options = { string = { ReferenceCamera = "X", URL = "http://x", Tag = "kept" } } })
   check(r.status == "ok", "solved: " .. tostring(r.code))
   local img = fake.objects["PRJ_IMG"]
@@ -785,7 +845,7 @@ test("adapter: content layer is a UIRenderTarget with RenderWidth/RenderHeight, 
   check(img and img.string and img.string.ReferenceCamera == nil and img.string.URL == nil, "ReferenceCamera/URL untouched")
   check(img and img.string and img.string.Tag == "kept", "other extra options still written")
   near(img.float.XScale, r.image.params.XScale, 1e-12, "inverse transform written")
-  unreal_adapter.set_api(nil)
+  cases.uninstall()
 end)
 
 test("adapter: chain hidden when all points are behind the view, shown again later", function()
@@ -793,24 +853,24 @@ test("adapter: chain hidden when all points are behind the view, shown again lat
                   point_003 = { x = 430, y = 100, z = 80 }, point_004 = { x = 370, y = -110, z = 60 } }
   local fake = fake_with_points(front)
   local proj = { type = "perspective", fov_deg = 90, near = 1 }
-  local r1 = main.run_in_game({ api = fake.api, projection = proj })
+  local r1 = main.run_in_game({ projection = proj })
   check(r1.status == "ok", "first apply ok")
   check(fake.objects["PRJ_1"].visible == true and fake.objects["PRJ_IMG"].visible == true, "visible after apply")
   -- move every point behind the camera
   for n, p in pairs(front) do fake.objects[n].pos = { x = -p.x, y = p.y, z = p.z } end
-  local r2 = main.run_in_game({ api = fake.api, projection = proj })
+  local r2 = main.run_in_game({ projection = proj })
   check(r2.status == "error" and r2.code == "not_visible" and r2.behind_camera == 4, "not_visible with 4 behind")
   check(r2.hidden == true, "result says hidden")
   check(fake.objects["PRJ_1"].visible == false and fake.objects["PRJ_IMG"].visible == false, "chain hidden recursively")
   -- only partly behind: not hidden by this rule
   for n, p in pairs(front) do fake.objects[n].pos = p end
-  local r3 = main.run_in_game({ api = fake.api, projection = proj })
+  local r3 = main.run_in_game({ projection = proj })
   check(r3.status == "ok" and fake.objects["PRJ_1"].visible == true and fake.objects["PRJ_IMG"].visible == true, "shown again")
   -- off to the side (not behind): reported, chain not hidden
   for n, p in pairs(front) do fake.objects[n].pos = { x = p.x, y = p.y + 5000, z = p.z } end
-  local r4 = main.run_in_game({ api = fake.api, projection = proj })
+  local r4 = main.run_in_game({ projection = proj })
   check(r4.code == "not_visible" and r4.hidden == nil and fake.objects["PRJ_1"].visible == true, "outside frustum sideways is not 'behind'")
-  unreal_adapter.set_api(nil)
+  cases.uninstall()
 end)
 
 
@@ -981,23 +1041,23 @@ end
 test("task 2: run_in_game finds point_001..point_00N and resizes the chain", function()
   unreal_adapter.clear_cache()
   local fake = fake_with_ngon(8)
-  local r = main.run_in_game({ api = fake.api })
+  local r = main.run_in_game({})
   check(r.status == "ok", "8 points solved: " .. tostring(r.code) .. " " .. tostring(r.message))
   check(#r.point_names == 8, "8 points discovered")
   check(chain_ok(fake, "Portal UI Layer", "PRJ_", r.frame_count), "chain built for 8 points")
   local frames8, spawned8 = r.frame_count, fake.spawned
   -- remove points 4..8: a triangle is left
   for k = 4, 8 do fake.api.wl_editor_delete_object(fake.objects[string.format("point_%03d", k)]) end
-  local r3 = main.run_in_game({ api = fake.api })
+  local r3 = main.run_in_game({})
   check(r3.status == "ok" and #r3.point_names == 3, "triangle solved")
   check(chain_ok(fake, "Portal UI Layer", "PRJ_", r3.frame_count), "chain shrunk to " .. r3.frame_count .. " boxes")
   check(r3.frame_count <= frames8, "fewer or equal boxes for the triangle")
   check(fake.spawned == spawned8, "objects reused, nothing spawned")
   -- 2 points: clear error
   fake.api.wl_editor_delete_object(fake.objects["point_003"])
-  local r2 = main.run_in_game({ api = fake.api })
+  local r2 = main.run_in_game({})
   check(r2.status == "error" and r2.code == "invalid_points", "2 points rejected")
-  unreal_adapter.set_api(nil)
+  cases.uninstall()
 end)
 
 test("task 3: deleted portal layer is spawned again with the whole chain", function()
@@ -1005,18 +1065,18 @@ test("task 3: deleted portal layer is spawned again with the whole chain", funct
     unreal_adapter.clear_cache()
     local fake = fake_with_ngon(4)
     fake.cascade = cascade
-    local r = main.run_in_game({ api = fake.api })
+    local r = main.run_in_game({})
     check(r.status == "ok", "first run")
     local layer1 = fake.objects["Portal UI Layer"]
     check(layer1 and layer1.prop == "UILayer", "layer spawned as UILayer named 'Portal UI Layer'")
     fake.api.wl_editor_delete_object(layer1)
-    local r2 = main.run_in_game({ api = fake.api })
+    local r2 = main.run_in_game({})
     check(r2.status == "ok", "run after the layer was deleted (cascade " .. tostring(cascade) .. ")")
     local layer2 = fake.objects["Portal UI Layer"]
     check(layer2 and layer2 ~= layer1 and not layer2.deleted, "new layer")
     check(chain_ok(fake, "Portal UI Layer", "PRJ_", r2.frame_count), "whole chain rebuilt under the new layer")
   end
-  unreal_adapter.set_api(nil)
+  cases.uninstall()
 end)
 
 test("task 3: two portals with their own layers and the same prefix", function()
@@ -1036,8 +1096,8 @@ test("task 3: two portals with their own layers and the same prefix", function()
   for k = 1, 6 do
     local o = fake.new("Point", string.format("point_%03d", k)); o.pos = pb[k]; o.parent = group
   end
-  local ra = main.run_in_game({ api = fake.api, layer = "Portal A", points_parent = "Portal A points" })
-  local rb = main.run_in_game({ api = fake.api, layer = "Portal B", points_parent = "Portal B points" })
+  local ra = main.run_in_game({ layer = "Portal A", points_parent = "Portal A points" })
+  local rb = main.run_in_game({ layer = "Portal B", points_parent = "Portal B points" })
   check(ra.status == "ok" and rb.status == "ok", "both portals solved")
   check(#ra.point_names == 4 and #rb.point_names == 6, "each portal found its own points (4 and 6) below its parent")
   check(chain_ok(fake, "Portal A", "PRJ_", ra.frame_count), "portal A chain below its layer")
@@ -1050,13 +1110,12 @@ test("task 3: two portals with their own layers and the same prefix", function()
   check(a1.visible == false and b1.visible ~= false, "hide is per layer")
   check(unreal_adapter.remove_chain("PRJ_", { layer = "Portal A" }) == ra.frame_count + 1, "remove only portal A")
   check(chain_ok(fake, "Portal B", "PRJ_", rb.frame_count), "portal B untouched")
-  unreal_adapter.set_api(nil)
+  cases.uninstall()
 end)
 
 test("task 6: a new UIRenderTarget gets RenderWidth/RenderHeight = screen size at creation", function()
   unreal_adapter.clear_cache()
   local fake = cases.fake_engine()
-  unreal_adapter.set_api(fake.api)
   local chain = unreal_adapter.ensure_chain("RT_", 2, { layer = "Portal UI Layer" })
   check(chain ~= nil, "chain created")
   local img = fake.objects["RT_IMG"]
@@ -1066,7 +1125,7 @@ test("task 6: a new UIRenderTarget gets RenderWidth/RenderHeight = screen size a
   unreal_adapter.clear_cache()
   unreal_adapter.ensure_chain("RT_", 2, { layer = "Portal UI Layer" })
   check(img.int.RenderWidth == 777, "existing render target keeps its size")
-  unreal_adapter.set_api(nil)
+  cases.uninstall()
 end)
 
 -- ------------------------------------------------------------ report

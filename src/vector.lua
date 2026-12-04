@@ -1,6 +1,15 @@
 -- vector.lua : 2D / 3D vector helpers.
--- Pure Lua, no game functions. Compatible with the Wild Life Lua 5.3 sandbox
--- (no setmetatable, no table.unpack, no math.atan2) and with LuaJIT / Lua 5.1+.
+--
+-- In the game the vector math uses the engine's own functions (wl_make_vector,
+-- wl_vector_add / _subtract / _multiply / _dot / _cross / _length / _normalize /
+-- _distance / _lerp). A game Vector is a plain table {x, y, z}; 2D vectors are
+-- the same tables with z = 0.
+-- Outside the game (tests, tools) the pure-Lua versions below are used; they
+-- are also exported as vector.lua_impl to mock the game functions.
+-- vector.use_game_functions(false) switches back to the Lua versions.
+--
+-- Compatible with the Wild Life Lua 5.3 sandbox (no setmetatable, no
+-- table.unpack, no math.atan2) and with LuaJIT / Lua 5.1+.
 
 local vector = {}
 
@@ -89,5 +98,70 @@ end
 function vector.fmt2(a)
   return string.format("(%.3f, %.3f)", a.x, a.y)
 end
+
+-- ---------------------------------------------------------------- backends
+
+local LUA_NAMES = { "v2", "add2", "sub2", "scale2", "dot2", "cross2", "len2", "dist2", "lerp2", "norm2",
+                    "v3", "add3", "sub3", "scale3", "dot3", "cross3", "len3", "lerp3", "norm3" }
+vector.lua_impl = {}
+for i = 1, #LUA_NAMES do vector.lua_impl[LUA_NAMES[i]] = vector[LUA_NAMES[i]] end
+
+vector.GAME_FUNCTIONS = { "wl_make_vector", "wl_vector_add", "wl_vector_subtract", "wl_vector_multiply",
+                          "wl_vector_dot", "wl_vector_cross", "wl_vector_length", "wl_vector_normalize",
+                          "wl_vector_distance", "wl_vector_lerp" }
+
+-- 2D tables created by this project have no z; the engine reads x, y, z.
+local function z0(a)
+  if a.z == nil then a.z = 0 end
+  return a
+end
+
+local function bind_game()
+  vector.v2 = function(x, y) return wl_make_vector(x, y, 0) end
+  vector.add2 = function(a, b) return wl_vector_add(z0(a), z0(b)) end
+  vector.sub2 = function(a, b) return wl_vector_subtract(z0(a), z0(b)) end
+  vector.scale2 = function(a, s) return wl_vector_multiply(z0(a), s) end
+  vector.dot2 = function(a, b) return wl_vector_dot(z0(a), z0(b)) end
+  vector.cross2 = function(a, b) return wl_vector_cross(z0(a), z0(b)).z end
+  vector.len2 = function(a) return wl_vector_length(z0(a)) end
+  vector.dist2 = function(a, b) return wl_vector_distance(z0(a), z0(b)) end
+  vector.lerp2 = function(a, b, t) return wl_vector_lerp(z0(a), z0(b), t) end
+  vector.norm2 = function(a)
+    local l = vector.len2(a)
+    if not (l > 0) or not vector.is_finite(l) then return nil end
+    return wl_vector_normalize(a)
+  end
+  vector.v3 = function(x, y, z) return wl_make_vector(x, y, z) end
+  vector.add3 = function(a, b) return wl_vector_add(a, b) end
+  vector.sub3 = function(a, b) return wl_vector_subtract(a, b) end
+  vector.scale3 = function(a, s) return wl_vector_multiply(a, s) end
+  vector.dot3 = function(a, b) return wl_vector_dot(a, b) end
+  vector.cross3 = function(a, b) return wl_vector_cross(a, b) end
+  vector.len3 = function(a) return wl_vector_length(a) end
+  vector.lerp3 = function(a, b, t) return wl_vector_lerp(a, b, t) end
+  vector.norm3 = function(a)
+    local l = vector.len3(a)
+    if not (l > 0) or not vector.is_finite(l) then return nil end
+    return wl_vector_normalize(a)
+  end
+end
+
+-- on = true (default): use the game functions if they all exist.
+-- Returns true when the game functions are in use.
+function vector.use_game_functions(on)
+  local all = on ~= false and wl_make_vector ~= nil and wl_vector_add ~= nil and wl_vector_subtract ~= nil
+    and wl_vector_multiply ~= nil and wl_vector_dot ~= nil and wl_vector_cross ~= nil
+    and wl_vector_length ~= nil and wl_vector_normalize ~= nil and wl_vector_distance ~= nil
+    and wl_vector_lerp ~= nil
+  if all then
+    bind_game()
+  else
+    for i = 1, #LUA_NAMES do vector[LUA_NAMES[i]] = vector.lua_impl[LUA_NAMES[i]] end
+  end
+  vector.using_game_functions = all
+  return all
+end
+
+vector.use_game_functions(true)
 
 return vector

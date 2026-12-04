@@ -21,6 +21,10 @@ local parallelogram = {}
 
 parallelogram.DEFAULT_MARGIN = 4      -- px, distance of loose sides from the polygon
 parallelogram.MIN_SIN = 0.02          -- min |sin| between the two side directions (~1.15 deg)
+-- px; the polygon may stick out of a parallelogram by this much (rounding,
+-- e.g. single-precision engine vector math); the final self-check in main.solve
+-- uses the same 1e-3 px tolerance
+parallelogram.CONTAIN_TOL = 1e-3
 parallelogram.PARALLEL_EPS = 1e-13   -- 1 + dot(n1, n2); ~4.5e-7 rad, < 1e-3 px over a screen
 
 local function err(code, message) return nil, { code = code, message = message } end
@@ -206,7 +210,7 @@ function parallelogram.decompose(poly, opts)
     if not par then return nil, e end
     -- containment check: the polygon must be inside every parallelogram
     local outside = polygon.max_outside(poly, par.corners)
-    if outside > 1e-6 then
+    if outside > parallelogram.CONTAIN_TOL then
       return err("decomposition_failed", string.format("polygon leaves parallelogram %d by %.3g px", k, outside))
     end
     out[#out + 1] = par

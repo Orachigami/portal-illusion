@@ -1,10 +1,11 @@
-# 2026-12-04 16:39 LuaJIT 2.1.1794386141 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/
+# 2026-12-04 17:36 LuaJIT 2.1.1794386141 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/
 ## tests/test_all.lua (default)
     (ranges over 200 cases: |offset| <= 1305 px, scale <= 10.80, |shear| <= 59.3 deg)
+    (float32 vector mocks: 9/9 scenes ok, worst self-check 5.5e-05 px)
     (portal corner: worst mismatch 0.000% with default near 0.01, 80.0% with near 10)
     (N-gons: 185 solved, max frames 3:2 5:3 6:3 8:4 12:6, worst 9.1e-13 px)
 
-passed 7307, failed 0
+passed 7323, failed 0
 
 ## tests/sandbox_check.lua
 ok   tilted_inside      vertices 4  frames 2  vertex error 1.14e-13 px

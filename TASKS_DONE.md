@@ -125,6 +125,25 @@ Format: `- [x] <task>` (done) / `- [ ] <task>` (in progress or blocked, with a n
 
 ## 2026-12-04 17:32
 
-- [ ] 1. Refactoring: do not look up game functions by string name; the global context is shared, so call the actual functions.
-- [ ] 2. Refactoring notice: vector.v2/add2/sub2/scale2/dot2/cross2/len2/norm2 match wl_make_vector / wl_vector_add / wl_vector_subtract / wl_vector_multiply / wl_vector_dot / wl_vector_cross / wl_vector_length / wl_vector_normalize (z = 0 for 2D); same for 3D. Own implementations may stay as mocks for tests.
-- [ ] 3. Passing api = _G is redundant: the global context is shared between all scripts in the game.
+- [x] 1. Refactoring: do not look up game functions by string name; the global context is shared, so call the actual functions.
+  - Done (src/unreal_adapter.lua): every game function is now called directly (`wl_get_object(name)`, …).
+    The string lookup (`call("wl_...")`, `G()`, `set_api`, `check_api`, `api_types`, `is_callable`, `REQUIRED`) is removed.
+  - Engine errors are not swallowed one by one any more. `main.run_in_game` runs inside one `pcall` and returns
+    `engine_error` with the original message (also for a missing function).
+  - Tests: the fake engine installs its functions as globals, exactly like the game (`fake.api == _G`).
+- [x] 2. Refactoring notice: vector.v2/add2/sub2/scale2/dot2/cross2/len2/norm2 match wl_make_vector / wl_vector_add / wl_vector_subtract / wl_vector_multiply / wl_vector_dot / wl_vector_cross / wl_vector_length / wl_vector_normalize (z = 0 for 2D); same for 3D. Own implementations may stay as mocks for tests.
+  - Done (src/vector.lua): in the game, v2/v3, add, sub, scale, dot, cross, len, norm, dist and lerp (2D and 3D)
+    call wl_make_vector / wl_vector_add / _subtract / _multiply / _dot / _cross / _length / _normalize / _distance /
+    _lerp. 2D vectors get z = 0; cross2 takes the z of wl_vector_cross. Zero vectors still give nil from norm
+    (checked before wl_vector_normalize).
+  - Pure Lua is used outside the game, kept as `vector.lua_impl`, and used as the mocks in the tests
+    (`cases.install_vector_mocks`). `WF.vector.use_game_functions(false)` switches back if needed.
+  - Precision check: with mocks that round every result to float32 (in case the engine uses floats), the internal
+    containment check failed on 7 of 9 scenes. That check was stricter (1e-6 px) than the final self-check (1e-3 px),
+    so it is now 1e-3 px too (`parallelogram.CONTAIN_TOL`). After that: all named scenes and 2,000 random scenes give
+    the same outcome as pure Lua, with a worst error of 5.5e-5 px.
+  - Note: few vector calls are on the hot path (clipping and the frame solver use plain arithmetic), so the extra
+    C++ calls should not cost much. Not measured in the game.
+- [x] 3. Passing api = _G is redundant: the global context is shared between all scripts in the game.
+  - Done: the `api` option is removed from `run_in_game` and `restore_image`, and from the README. Passing it does nothing.
+- Common: tests 7323/0 (`docs/test_results.txt`), bundle rebuilt, sandbox check passed. Not verified in the game yet.

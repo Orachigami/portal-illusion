@@ -8,7 +8,7 @@ deepest UI Render Target is visible only where all the boxes overlap.
 Status: tested live in the game by the user with camera FOV 90; it renders correctly.
 
 ```
-src/vector.lua          2D/3D vectors, atan2 without math.atan2
+src/vector.lua          2D/3D vectors (game wl_vector_* functions in the game, pure Lua elsewhere), atan2
 src/matrix.lua          4x4 matrices, 2D affine maps (mul, inverse, singular check)
 src/polygon_clip.lua    Sutherland-Hodgman: homogeneous (clip space) and 2D half-planes
 src/polygon.lua         normalize, convexity, half-planes, containment, border edges
@@ -37,6 +37,15 @@ SEEDS=5000 lua tests/test_all.lua
 ```bash
 lua tools/build_bundle.lua && lua tests/sandbox_check.lua && lua tools/make_examples.lua
 ```
+
+**Vector math in the game.** `vector.lua` uses the engine functions when they exist:
+`v2/v3 → wl_make_vector` (z = 0 for 2D), `add → wl_vector_add`, `sub → wl_vector_subtract`,
+`scale → wl_vector_multiply`, `dot → wl_vector_dot`, `cross → wl_vector_cross` (2D: its `z`),
+`len → wl_vector_length`, `norm → wl_vector_normalize` (zero vectors still return nil), `dist → wl_vector_distance`,
+`lerp → wl_vector_lerp`. Outside the game the pure-Lua versions are used; they are kept as `vector.lua_impl` and
+serve as the mocks in the tests. `WF.vector.use_game_functions(false)` switches back to pure Lua.
+Even if the engine computed in single precision, every test scene still solves: the self-check error stays below 1e-4 px.
+The hot loops (clipping, frame solving) use plain arithmetic and do not depend on this.
 
 `luajit` also works. The code uses only the subset shared by Lua 5.1, LuaJIT and 5.3.
 It avoids everything the game sandbox lacks: `require` (the bundle supplies its own),
@@ -150,7 +159,6 @@ back, and stops on the first mismatch.
 2. Run (every frame):
    ```lua
    local r = WF.main.run_in_game{
-     api        = _G,                 -- optional: table that holds the wl_* functions (default: _G)
      layer      = "Portal UI Layer",  -- this portal's UI layer (default "Portal UI Layer")
      prefix     = "PRJ_",
      -- points: point_001, point_002, ... are found automatically (3 or more);
@@ -172,10 +180,9 @@ back, and stops on the first mismatch.
    - **Render target size:** a newly spawned `UIRenderTarget` gets `RenderWidth`/`RenderHeight` = screen size at once.
      After that they are written only when the value changes.
    - `WF.unreal_adapter.remove_chain("PRJ_", { layer = "Portal UI Layer", remove_layer = false })` cleans up.
-   - If the result is `missing_game_functions`, the bundle cannot reach the `wl_*` functions
-     from where it was executed; pass `api = _G` from the calling prop. `WF.unreal_adapter.check_api()`
-     lists what is missing, `print(WF.unreal_adapter.api_types())` prints the Lua type of each.
-     Game functions are C++ bindings: their `type()` may be `userdata`/`table`, not `function`. Engine errors come back as `engine_error` with the original message.
+   - Game functions are called directly (`wl_get_object(name)`, …): the game's Lua context is shared by every
+     script, so no `api` table is needed. An error raised by a game function (or a missing one) is caught by
+     `run_in_game` and returned as `engine_error` with the original message.
    - **Visibility:** if all points are behind the camera, `run_in_game` returns `not_visible` and hides the chain
      (`wl_set_object_visibility(PRJ_1, false, true)`, `result.hidden = true`). The next successful apply shows it again.
 3. **Spawn quota:** the game spawns only about 3 new props per executed chunk. If the result is
@@ -224,7 +231,9 @@ Usage:
 - **Live:** the user tested the current version in the game with camera FOV 90; the cut and the restored
   render target are correct.
 - **Offline**, LuaJIT 2.1 (see `docs/test_results.txt`):
-  - 7,307 checks pass by default.
+  - 7,323 checks pass by default.
+  - The game vector backend is tested with mocks: the results are identical to pure Lua. With float32-rounded mocks,
+    all 9 named scenes and 2,000 random scenes give the same outcome (worst self-check 5.5e-5 px).
   - Projection: matches the pinhole formula, finite and in-viewport on random scenes, exact edge intersections,
     vertex counts 3/4/5/6/7/8, near plane (including points 1e-9 from it), far plane, orthographic, bow-tie input.
   - Camera 0.5–30 cm from the portal plane next to a corner, with 3 points behind it: the cut matches ray casting
@@ -240,6 +249,6 @@ Usage:
     spawn quota, layer re-created after deletion (with and without child deletion), two portals with the same
     prefix, chain resized when points are added or removed, render size set when the render target is created.
   - The bundle runs with the sandbox's missing functions removed (`tests/sandbox_check.lua`).
-- **Not verified live yet:** the changes of 2026-12-04 (near plane 0.01, N points, own UI layer, render size at
+- **Not verified live yet:** direct game-function calls and the wl_vector_* backend (2026-12-05), and the changes of 2026-12-04 (near plane 0.01, N points, own UI layer, render size at
   creation). They only use game functions that are already in use, plus `wl_get_object_below` and
   `wl_is_object_valid` from the documentation.
