@@ -102,10 +102,41 @@ function unreal_adapter.read_viewport()
 end
 
 -- UI Layer local space -> screen. The UI scale divides layout units.
-function unreal_adapter.root_transform()
+function unreal_adapter.ui_scale()
   local s = wl_get_ui_scale()
   if not vector.is_finite(s) or s <= 0 then s = 1 end
+  return s
+end
+
+function unreal_adapter.root_transform()
+  local s = unreal_adapter.ui_scale()
   return matrix.affine_scale(s, s)
+end
+
+-- Size of a screen-filling widget in layout units.
+function unreal_adapter.layout_size()
+  local vp, s = unreal_adapter.read_viewport(), unreal_adapter.ui_scale()
+  if not (vector.is_finite(vp.width) and vector.is_finite(vp.height)) then return vp end
+  return { width = vp.width / s, height = vp.height / s }
+end
+
+-- Copy of `model` with root and base filled in for the current UI scale.
+-- The viewport and the projected polygon are in screen pixels, but a box that
+-- fills the layer is measured in layout units: screen / ui_scale. Pivot,
+-- offsets and the frame corners all depend on that size.
+-- Values already given by the caller are kept; a caller-supplied root means the
+-- caller describes the layout, so base is not derived then.
+function unreal_adapter.ui_model(model, viewport)
+  local m = {}
+  for k, v in pairs(model or {}) do m[k] = v end
+  if m.root == nil then
+    local s = unreal_adapter.ui_scale()
+    m.root = matrix.affine_scale(s, s)
+    if m.base == nil then
+      m.base = { x = 0, y = 0, w = (m.width or viewport.width) / s, h = (m.height or viewport.height) / s }
+    end
+  end
+  return m
 end
 
 -- wl_get_camera_rotation() returns (roll, pitch, yaw) in (x, y, z) — verified live.
@@ -216,8 +247,9 @@ function unreal_adapter.ensure_chain(prefix, n, opts)
   wl_set_object_integer_option(img, "VerticalAlignment", cfg.image_alignment)
   local chain = { boxes = boxes, image = img, layer = layer, layer_name = lname }
   if spawned then
-    -- a new render target starts with the screen size (TASKS 2026-12-04 #6)
-    local vp = unreal_adapter.read_viewport()
+    -- a new render target starts with the screen size (TASKS 2026-12-04 #6),
+    -- in layout units: screen / ui_scale
+    local vp = unreal_adapter.layout_size()
     if vector.is_finite(vp.width) and vector.is_finite(vp.height) then
       unreal_adapter.set_render_size(img, vp.width, vp.height)
       chain.render_w, chain.render_h = math.floor(vp.width + 0.5), math.floor(vp.height + 0.5)
@@ -341,7 +373,7 @@ function unreal_adapter.restore_image(opts)
   local img, spawned = get_or_spawn(cfg.image_prop, image_name, layer)
   if not img then return false, { code = "spawn_quota", message = "could not spawn " .. image_name } end
   if spawned then
-    local vp0 = unreal_adapter.read_viewport()
+    local vp0 = unreal_adapter.layout_size()
     if vector.is_finite(vp0.width) and vector.is_finite(vp0.height) then
       unreal_adapter.set_render_size(img, vp0.width, vp0.height)
     end
@@ -351,10 +383,8 @@ function unreal_adapter.restore_image(opts)
   wl_set_object_integer_option(img, "VerticalAlignment", cfg.image_alignment)
 
   local vp = unreal_adapter.read_viewport()
-  local m = {}
-  for k, v in pairs(opts.model or {}) do m[k] = v end
+  local m = unreal_adapter.ui_model(opts.model, vp)
   m.width, m.height = m.width or vp.width, m.height or vp.height
-  m.root = m.root or unreal_adapter.root_transform()
   m.image_rect = opts.image_rect or m.image_rect
   local model = frame_solver.make_model(m)
   local res, e = frame_solver.restore_image(params, model)

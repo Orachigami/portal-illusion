@@ -200,16 +200,19 @@ function main.run_in_game_unprotected(opts)
   end
   local points, pe = adapter.read_points(names, opts)
   if not points then return fail("input", pe) end
+  local viewport = adapter.read_viewport()
+  -- copy: the caller's options table is reused between runs, so values derived
+  -- from the current resolution must not be stored in it
+  local options = {}
+  for k, v in pairs(opts.options or {}) do options[k] = v end
+  options.model = adapter.ui_model(options.model, viewport)
   local input = {
     points = points,
     camera = adapter.read_camera(),
     projection = opts.projection or { type = "perspective", fov_deg = 90, near = projection.DEFAULT_NEAR },
-    viewport = adapter.read_viewport(),
-    options = opts.options,
+    viewport = viewport,
+    options = options,
   }
-  if input.options == nil then input.options = {} end
-  if input.options.model == nil then input.options.model = {} end
-  if input.options.model.root == nil then input.options.model.root = adapter.root_transform() end
   local result = main.solve(input)
   result.point_names = names
   if result.status ~= "ok" then

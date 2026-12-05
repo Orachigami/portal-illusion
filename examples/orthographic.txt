@@ -2,6 +2,6 @@ case orthographic
 status ok
 vertices 4 (clipped 4), frames 1, points behind camera 0, planes cut: 
 polygon (px): (915.014, 547.134) (878.880, 840.004) (433.012, 871.398) (469.147, 578.528)
-verification: max vertex distance 3.41e-13 px, area 129446.771 vs 129446.771 px^2
+verification: max vertex distance 3.41e-013 px, area 129446.771 vs 129446.771 px^2
 frame 1 (relative):  XScale=0.231714  YScale=0.271960  XShear=-5.530635  YShear=-5.530635  RotationOffset=-178.497009  XPositionOffset=-285.986803  YPositionOffset=169.266210
 content image (relative):  XScale=4.329374  YScale=3.738966  XShear=5.824576  YShear=5.824576  RotationOffset=177.626026  XPositionOffset=-1151.593316  YPositionOffset=554.755231

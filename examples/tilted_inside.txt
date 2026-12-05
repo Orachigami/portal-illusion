@@ -2,7 +2,7 @@ case tilted_inside
 status ok
 vertices 4 (clipped 4), frames 2, points behind camera 0, planes cut: 
 polygon (px): (1148.850, 325.341) (1159.468, 589.594) (701.381, 731.823) (651.898, 436.250)
-verification: max vertex distance 1.14e-13 px, area 137467.761 vs 137467.761 px^2
+verification: max vertex distance 3.41e-013 px, area 137467.761 vs 137467.761 px^2
 frame 1 (relative):  XScale=0.159876  YScale=0.473314  XShear=5.139924  YShear=5.139924  RotationOffset=82.558944  XPositionOffset=-55.422713  YPositionOffset=-4.785298
 frame 2 (relative):  XScale=0.995901  YScale=1.014520  XShear=5.786391  YShear=5.786391  RotationOffset=171.784992  XPositionOffset=-158.649922  YPositionOffset=-42.479283
 content image (relative):  XScale=2.649058  YScale=5.752058  XShear=19.517948  YShear=19.517948  RotationOffset=112.786827  XPositionOffset=-280.493099  YPositionOffset=64.323819
