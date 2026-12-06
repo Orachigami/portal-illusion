@@ -16,6 +16,7 @@ local frame_solver = require("frame_solver")
 local main = {}
 
 main.VERIFY_TOL = 1e-3 -- px, frame intersection vs reference polygon
+main.FULLSCREEN_TOL = 1e-6 -- relative area, rounding allowance for "fills the screen"
 
 local function fail(stage, e)
   return { status = "error", stage = stage, code = e and e.code or "unknown", message = e and e.message or "",
@@ -89,6 +90,8 @@ function main.solve(input)
 
   local result = {
     status = "ok",
+    -- the polygon is already clipped to the viewport, so equal area = full cover
+    fills_screen = polygon.area(poly) >= vp.width * vp.height * (1 - main.FULLSCREEN_TOL),
     polygon = poly,
     vertex_count = #poly,
     frame_count = #frames,
@@ -179,7 +182,11 @@ end
 --   point_prefix = "point_",           for the automatic search
 --   points_parent = "My Portal",       optional: search the points only below this object
 --   projection   = { type = "perspective", fov_deg = 90, near = 0.01 },
---   options      = {...}, color, image_options, verify
+--   options      = {...}, color, image_options, verify,
+--   keep_visible_behind = false,       true: do not hide the portal when all points are
+--                                      behind the view (it keeps its last written shape)
+--   on_fullscreen = function(result),  called on every run in which the portal image
+--                                      covers the whole screen, after it was written
 -- }
 function main.run_in_game(opts)
   -- game functions raise Lua errors (for example a missing object option);
@@ -217,7 +224,8 @@ function main.run_in_game_unprotected(opts)
   result.point_names = names
   if result.status ~= "ok" then
     -- all points behind the view: hide the chain instead of leaving a stale picture
-    if result.code == "not_visible" and result.behind_camera == #points then
+    if result.code == "not_visible" and result.behind_camera == #points
+      and not opts.keep_visible_behind then
       result.hidden = adapter.set_chain_visible(opts.prefix or "PRJ_", false, opts)
     end
     return result
@@ -228,6 +236,7 @@ function main.run_in_game_unprotected(opts)
     f.point_names = names
     return f
   end
+  if result.fills_screen and opts.on_fullscreen then opts.on_fullscreen(result) end
   return result
 end
 
