@@ -1249,6 +1249,133 @@ test("task 6: a new UIRenderTarget gets RenderWidth/RenderHeight = screen size a
   cases.uninstall()
 end)
 
+-- ------------------------------------------------------------ portal crossing geometry
+-- main.plane_state fields + main.cross_test (PLAN_CROSSING.md § B). World convention:
+-- yaw 0 looks along +x, z is up, distances are cm.
+
+local function portal_rect(cx, cy, cz, hy, hz)
+  return { { x = cx, y = cy - hy, z = cz - hz }, { x = cx, y = cy + hy, z = cz - hz },
+           { x = cx, y = cy + hy, z = cz + hz }, { x = cx, y = cy - hy, z = cz + hz } }
+end
+local function cam_x(x, z, yaw, roll)
+  return { position = { x = x, y = 0, z = z },
+           rotation = { pitch = 0, yaw = yaw or 0, roll = roll or 0 } }
+end
+local PROJOPT = { type = "perspective", fov_deg = 90 }
+local VP = { width = VW, height = VH }
+
+test("crossing: the plane alone fires outside the aperture, cross_test does not", function()
+  local pts = portal_rect(500, 0, 0, 100, 100)
+  local prev = { x = 460, y = 800, z = 0 }          -- 8 portal widths to the side
+  local cam = { position = { x = 540, y = 800, z = 0 }, rotation = { pitch = 0, yaw = 0, roll = 0 } }
+  local pl = main.plane_state(pts, cam.position, prev)
+  check(pl.crossed == true, "the plane alone fires (the false trigger this batch fixes)")
+  near(pl.step, 80, 1e-9, "step in cm")
+  check(pl.normal ~= nil and math.abs(vector.len3(pl.normal) - 1) < 1e-12, "unit normal reported")
+  local x = main.cross_test(pts, cam, prev, PROJOPT, VP)
+  check(x.crossed == true, "crossed is still reported for information")
+  check(x.inside == false, "the crossing point lies outside the aperture")
+  near(x.hit_margin, -700, 1e-9, "the margin is SIGNED: 800 - 100 outside")
+  near(x.t, 0.5, 1e-12, "t of the segment crossing")
+  check(x.verdict == false, "strict predicate: no teleport")
+end)
+
+test("crossing: hit point, clearance, eps, and both directions", function()
+  local pts = portal_rect(500, 0, 0, 200, 150)       -- size 500 -> eps 0.5 cm
+  local x = main.cross_test(pts, cam_x(600, 0), { x = 400, y = 0, z = 0 }, PROJOPT, VP)
+  near(x.t, 0.5, 1e-12, "t")
+  near(x.hit.x, 500, 1e-9, "the hit lies on the portal plane")
+  near(x.hit.y, 0, 1e-12, "the hit is at the aperture centre")
+  near(x.hit_margin, 150, 1e-9, "clearance to the nearest edge (z half-extent)")
+  near(x.step, 200, 1e-9, "step")
+  near(x.eps, 0.5, 1e-12, "eps = PLANE_EPS * portal size, the float floor is smaller here")
+  check(x.inside == true and x.crossed == true, "inside and on definite sides")
+  check(x.coverage and x.coverage.covers_viewport == true, "the aperture covers the view 125 cm early")
+  check(x.verdict == true, "verdict: forward pass through an aperture big enough to cover")
+  -- the same pass seen from the far side, camera turned back to the portal
+  local y = main.cross_test(pts, { position = { x = 400, y = 0, z = 0 },
+                                  rotation = { pitch = 0, yaw = 180, roll = 0 } },
+                                  { x = 600, y = 0, z = 0 }, PROJOPT, VP)
+  check(x.front_to_back ~= y.front_to_back, "front_to_back tells the direction of the pass")
+  check(y.verdict == true, "the predicate is bidirectional; the CALLER maps direction to teleport")
+  near(y.hit_margin, 150, 1e-9, "reverse clearance matches")
+end)
+
+test("crossing: a tall narrow strip passes the screen-height heuristic, not the test", function()
+  local pts = portal_rect(500, 0, 0, 5, 1000)        -- 10 cm wide, 20 m tall
+  local x = main.cross_test(pts, cam_x(540, 0), { x = 460, y = 0, z = 0 }, PROJOPT, VP)
+  check(x.inside == true, "the player does pass through the strip")
+  check(x.coverage and x.coverage.center_inside == true, "the strip contains the screen centre")
+  check(x.coverage.covers_viewport == false, "but it covers none of the sides: no seamless pass")
+  check(x.verdict == false, "no teleport")
+  check(x.coverage.area_ratio < 0.1, "the covered fraction is small (" ..
+    string.format("%.4f", x.coverage.area_ratio) .. ")")
+end)
+
+test("crossing: roll does not break the coverage test", function()
+  local pts = portal_rect(500, 0, 0, 1000, 1000)
+  local x = main.cross_test(pts, cam_x(540, 0, 0, 45), { x = 460, y = 0, z = 0 },
+    PROJOPT, VP, { cover_back = 0.05 })
+  check(x.verdict == true, "the verdict holds at 45 deg roll")
+  check(x.coverage.center_inside == true, "a square aperture covers the view at 45 deg roll")
+  near(x.coverage.area_ratio, 1, 1e-9, "whole viewport covered")
+  near(x.coverage.sample_back, 0.05 * 2828.4271, 0.01, "cover_back scales with the portal size")
+end)
+
+test("crossing: crossing while looking away gives no coverage", function()
+  local pts = portal_rect(500, 0, 0, 1000, 1000)
+  local x = main.cross_test(pts, cam_x(540, 0, 180), { x = 460, y = 0, z = 0 }, PROJOPT, VP)
+  check(x.crossed == true and x.inside == true, "the position test still passes")
+  check(x.coverage == nil and x.coverage_error == "not_visible",
+    "the sample camera is inside the aperture, the aperture is behind it")
+  check(x.verdict == false, "no teleport for a player who is not looking at the portal")
+end)
+
+test("crossing: the eps floor stops a camera at rest from flapping sides", function()
+  -- a 5 cm portal near 1e5 cm: PLANE_EPS gives 0.005 cm, single precision gives 0.01 cm
+  local pts = portal_rect(100000, 0, 0, 2, 1.5)
+  local a, b = { x = 99999.994, y = 0, z = 0 }, { x = 100000.006, y = 0, z = 0 }
+  local st = main.plane_state(pts, b, a)
+  near(st.eps, 100000.006 * main.FLOAT_EPS, 1e-12, "eps comes from the float floor")
+  check(st.on_plane == true and st.crossed == false, "the jitter is inside the dead zone: no crossing")
+  local none = 0
+  for k = 1, 20 do
+    local p = k % 2 == 0 and a or b
+    local q = k % 2 == 0 and b or a
+    if main.plane_state(pts, p, q).crossed then none = none + 1 end
+  end
+  check(none == 0, "20 jittered frames fire nothing (" .. none .. ")")
+  main.FLOAT_EPS = 0                       -- what the code did before this batch
+  local before = 0
+  for k = 1, 20 do
+    local p = k % 2 == 0 and a or b
+    local q = k % 2 == 0 and b or a
+    if main.plane_state(pts, p, q).crossed then before = before + 1 end
+  end
+  main.FLOAT_EPS = 1e-7
+  check(before == 20, "without the floor every jittered frame fires (" .. before .. ")")
+end)
+
+test("crossing: no segment crossing, no camera, no plane", function()
+  local pts = portal_rect(500, 0, 0, 200, 150)
+  local x = main.cross_test(pts, cam_x(300, 0), { x = 200, y = 0, z = 0 }, PROJOPT, VP)
+  check(x ~= nil, "still returns a table (not nil: nil means no plane)")
+  check(x.hit == nil and x.coverage == nil and x.verdict == false, "no hit, no coverage, no verdict")
+  check(x.crossed == false, "both frames on the same side")
+  check(main.plane_state({ { x = 0, y = 0, z = 0 }, { x = 1, y = 0, z = 0 } }, { x = 0, y = 0, z = 0 }, nil) == nil,
+    "2 points give no plane")
+  check(main.cross_test(pts, { position = nil }, nil, PROJOPT, VP) == nil, "no camera position")
+  check(main.plane_state(pts, { x = 0, y = 0, z = 0 }, nil).crossed == false, "no previous position")
+end)
+
+test("crossing: a segment that spans a teleport still passes geometry (the caller must gate it)", function()
+  local pts = portal_rect(500, 0, 0, 200, 150)
+  local x = main.cross_test(pts, cam_x(510, 0), { x = -1500, y = 0, z = 0 }, PROJOPT, VP)
+  near(x.step, 2010, 1e-9, "step is reported so a caller can reject the frame")
+  check(x.crossed == true and x.inside == true and x.verdict == true,
+    "documented risk: geometry alone cannot see that the segment spans a teleport (PLAN_CROSSING.md § J)")
+end)
+
 -- ------------------------------------------------------------ report
 print(string.format("\npassed %d, failed %d", passed, failed))
 for i = 1, #failures do print("  FAIL " .. failures[i]) end

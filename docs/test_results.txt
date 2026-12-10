@@ -76,3 +76,9 @@ refactor (WF.portal.update / WF.portal.apply, pure-Lua vectors) and the pool beh
 boxes created once and kept, identity spares in place of deleted boxes, the render target
 under the deepest pool box, and with them wl_get_object_below / wl_is_object_valid.
 The numbers above are offline evidence only; the live confirmation carries no figures.
+
+# 2026-12-10 20:56 (+01:00) OFFLINE Lua 5.3 - crossing geometry (PLAN_CROSSING.md batch A)
+lua53 tests/test_all.lua  -> passed 8896, failed 0   (was 8852, +44 crossing checks)
+lua53 tests/sandbox_check.lua -> sandbox check passed
+dist/game_bundle.lua rebuilt, 104331 bytes (WF.main.cross_test, main.FLOAT_EPS, main.COVER_BACK)
+nothing was executed in the game: the new tests are pure geometry only

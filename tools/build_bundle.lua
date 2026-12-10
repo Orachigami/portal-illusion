@@ -2,7 +2,8 @@
 -- (the game Lua has no require/load/dofile). Run from the project root:
 --   lua tools/build_bundle.lua
 -- In the game, execute the bundle once; it defines the global table WF:
---   WF.main.solve(input), WF.portal.update(opts), WF.portal.remove_chain("PRJ_")
+--   WF.portal.update(opts), WF.portal.remove_chain("PRJ_"),
+--   WF.main.solve(input), WF.main.cross_test(points, camera, prev_pos, proj, viewport)
 
 local order = { "vector", "matrix", "polygon_clip", "polygon", "projection",
                 "parallelogram", "frame_solver", "portal", "main" }

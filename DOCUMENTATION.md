@@ -311,24 +311,66 @@ frame 1 (relative): XScale=0.075740 YScale=0.269299 RotationOffset=-135.000000
 
 ### Crossing the portal plane
 
+The plane check answers "the camera changed side". The plane is **infinite**, so that
+alone also fires when you walk past the *side* of a portal. `WF.main.cross_test` adds
+the two tests that decide whether the camera passed through the **aperture**:
+
 ```lua
+local names = { "point_001", "point_002", "point_003", "point_004" }
 local prev = nil
 local function frame()
-  local r = WF.portal.update{
-    prev_camera = prev,
-    on_plane_cross = function(info)   -- signed distance camera -> portal plane
-      print("crossed, distance", info.distance, info.crossed)
-    end,
-  }
-  prev = WF.portal.read_camera().position
-  return r
+  local pts = WF.portal.read_points(names)                 -- { {x,y,z}, ... } in cm
+  local cam = WF.portal.read_camera()
+  local x = WF.main.cross_test(pts, cam, prev,
+    { type = "perspective", fov_deg = 90, near = 0.01 }, { width = 1920, height = 1080 })
+  prev = cam.position
+  if x and x.verdict then teleport_player() end            -- the seamless pass
+  return WF.portal.update{ layer = "Portal UI Layer", prefix = "PRJ_" }
 end
 ```
 
-`on_plane_cross` fires when the camera moves from one side of the portal plane
-to the other between two frames — it also fires in frames where the portal is
-an edge-on sliver (`degenerate_polygon`), because the check runs before
-projection.
+```
+x.crossed        the segment changed side (|distance| > eps at both ends)
+x.distance       signed distance camera -> portal plane, cm
+x.eps            max(PLANE_EPS * portal size, FLOAT_EPS * |camera coordinate|)
+                 the second term is the single-precision resolution of the position the
+                 engine hands us; without it a camera standing still near 1e5 cm flaps
+                 sides every frame
+x.on_plane       |distance| < eps: no definite side this frame
+x.step           |camera - prev| in cm; a player teleport shows up here (a segment that
+                 spans a teleport must not be read as a walking crossing)
+x.hit, x.t       where the segment crosses the plane, and its parameter. Present whenever
+                 the SEGMENT crosses, so also inside the dead zone
+x.inside         the hit point lies inside the aperture
+x.hit_margin     its clearance from the nearest edge in cm, NEGATIVE outside: you can require
+                 the PLAYER to fit through, not just the point
+x.front_to_back  the direction of the pass; which side is "front" is your convention, because
+                 the normal follows the point order
+x.coverage       at a camera 25% of the portal size BEFORE the crossing point (main.COVER_BACK,
+                 or opts.cover_back): does the projected aperture already cover the whole
+                 viewport (covers_viewport), and the screen centre (center_inside)?
+x.verdict        crossed AND inside AND covers_viewport
+x.coverage_error "not_visible" when that sample camera sees no aperture at all (looking
+                 away, or the portal behind the camera)
+```
+
+`WF.main.plane_state(points, cam_pos, prev_pos)` returns the same fields up to
+`front_to_back` without the aperture tests.
+
+**Not wired into the loop yet:** `portal.update` still fires `on_plane_cross` from the
+plane test alone, and `on_fullscreen` on every covering frame. Call `cross_test` yourself
+as above, or wait for the loop to carry the strict predicate (PLAN_CROSSING.md, batch B).
+
+What the exact test catches that "top and bottom of the portal are about the height of the
+screen" does not:
+
+- a 10 cm wide, 20 m tall strip has the height of the screen and covers none of its sides —
+  `inside` is true, `center_inside` is true, `covers_viewport` is false, so no teleport;
+- camera roll: containment is exact under roll, a height comparison is not.
+
+The sample is placed **before** the crossing point, never on the plane: on the plane the
+projection is degenerate, and the crossing frame is usually an edge-on sliver — which is
+also why `on_plane_cross` runs before projection in `portal.update`.
 
 ### Several portals
 
