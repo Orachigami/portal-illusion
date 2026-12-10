@@ -71,7 +71,7 @@ covering the whole screen 0.
 
 Camera orientation can be given as `rotation = {pitch, yaw, roll}` (degrees) or
 as `forward` (+ optional `up`). `wl_get_camera_rotation()` returns
-`(roll, pitch, yaw)` in `(x, y, z)` — verified live; the adapter converts it.
+`(roll, pitch, yaw)` in `(x, y, z)` — verified live; `portal.read_camera` converts it.
 
 **A box's transform** (UMG `FWidgetTransform`, in this order): Scale → Shear →
 Rotation → Translation, about the render pivot `p` (default: the rect center):
@@ -101,6 +101,13 @@ Execute the bundle **once** in the game, for example as the `Code` of a Lua
 prop. After that `WF` is available in every script (the game's Lua context is
 shared by all scripts).
 
+**Renamed 2026-12-10:** the per-frame call used to be `WF.main.run_in_game{…}`. It
+is `WF.portal.update{…}` now, and everything that touches the game lives under
+`WF.portal` (`update`, `apply`, `restore_image`, `remove_chain`, `set_chain_visible`,
+…); `WF.main` is pure geometry (`solve`, `reconstruct`, `restore_image`,
+`validate_result`, `plane_state`). No alias is shipped: change your prop script in
+the same step in which you re-execute the rebuilt bundle.
+
 ### Step 2 — place the portal points
 
 Create props that mark the corners of the portal opening, named:
@@ -119,17 +126,17 @@ chain grows or shrinks to match. If you prefer other names, pass
 ### Step 3 — run the solver every frame
 
 ```lua
-local r = WF.main.run_in_game{
+local r = WF.portal.update{
   layer  = "Portal UI Layer",   -- this portal's UI layer (name)
   prefix = "PRJ_",             -- box and render-target names below that layer
 }
--- run_in_game is meant to run EVERY frame: do not print every frame, it floods
+-- portal.update is meant to run EVERY frame: do not print every frame, it floods
 -- the log. Print only in testing, or when something changes, e.g.
 -- if r.status ~= last_status then print(r.status, r.code, r.message) last_status = r.status end
 if r.status ~= last_status then print(r.status, r.code, r.message, #(r.point_names or {}), r.vertex_count, r.frame_count) last_status = r.status end
 ```
 
-`run_in_game` reads the camera (`wl_get_camera_position` /
+`portal.update` reads the camera (`wl_get_camera_position` /
 `wl_get_camera_rotation`) and the screen size, finds the points, solves, and
 writes the UI:
 
@@ -190,12 +197,12 @@ One box suffices here: the diamond is a parallelogram.
 ### Step 6 — clean up
 
 ```lua
-WF.unreal_adapter.remove_chain("PRJ_", { layer = "Portal UI Layer", remove_layer = false })
+WF.portal.remove_chain("PRJ_", { layer = "Portal UI Layer", remove_layer = false })
 ```
 
 Deletes the boxes and the render target below the layer; the layer stays unless
 `remove_layer = true`. If the layer is deleted by other means, the next
-`run_in_game` spawns the layer and the whole chain again.
+`portal.update` spawns the layer and the whole chain again.
 
 ### Known in-game constraints
 
@@ -209,11 +216,11 @@ Deletes the boxes and the render target below the layer; the layer stays unless
   few cm from the portal plane lost most of the cut (a small triangle instead of
   the rest of the screen). If you pass your own projection, do not set
   `near = 10`.
-- **UI scale:** boxes measure layout units = screen / ui_scale; the adapter
+- **UI scale:** boxes measure layout units = screen / ui_scale; `portal`
   reads `wl_get_ui_scale()` and fills `root`/`base` automatically. Non-integer
   scale is fine.
 - **Game function errors:** an error raised by a `wl_*` function is caught by
-  `run_in_game` and returned as `engine_error` with the original message; your
+  `portal.update` and returned as `engine_error` with the original message; your
   script is not interrupted.
 
 ---
@@ -228,7 +235,7 @@ above, panel B is exactly the `corner_triangle` scene.
 ### Full-screen portal from 4 points (the minimal call)
 
 ```lua
-WF.main.run_in_game{ layer = "Portal UI Layer", prefix = "PRJ_" }
+WF.portal.update{ layer = "Portal UI Layer", prefix = "PRJ_" }
 ```
 
 ### A tilted quad (2 boxes)
@@ -254,7 +261,7 @@ values change.
 When the portal polygon covers the whole viewport, all four border edges are
 skipped (the screen clips them), so **no boxes are needed**:
 `frame_count = 0`, `fills_screen = true`. The render target stays a plain
-full-screen layer. `run_in_game` writes the zero-frame chain: the render target
+full-screen layer. `portal.update` writes the zero-frame chain: the render target
 is parented directly under the layer.
 
 Use `on_fullscreen = function(result) … end` to get a callback on those frames.
@@ -282,7 +289,7 @@ frame 1 (relative): XScale=0.075740 YScale=0.269299 RotationOffset=-135.000000
   result is 6 vertices and 2 boxes. The cut edge is a real geometric clip in
   clip space, not a clamp.
 - **All behind** (`floor_behind_camera` keeps points in front; the pure
-  behind case): `run_in_game` returns `not_visible` with
+  behind case): `portal.update` returns `not_visible` with
   `behind_camera = N` and hides the whole chain
   (`wl_set_object_visibility(PRJ_1, false, true)`), so no stale picture is
   left. Use `keep_visible_behind = true` to keep the last shape visible, and
@@ -296,13 +303,13 @@ frame 1 (relative): XScale=0.075740 YScale=0.269299 RotationOffset=-135.000000
 ```lua
 local prev = nil
 local function frame()
-  local r = WF.main.run_in_game{
+  local r = WF.portal.update{
     prev_camera = prev,
     on_plane_cross = function(info)   -- signed distance camera -> portal plane
       print("crossed, distance", info.distance, info.crossed)
     end,
   }
-  prev = WF.unreal_adapter.read_camera().position
+  prev = WF.portal.read_camera().position
   return r
 end
 ```
@@ -317,8 +324,8 @@ projection.
 Each portal gets its own UI layer and its own point parent:
 
 ```lua
-WF.main.run_in_game{ layer = "Portal A", prefix = "PRJ_", points_parent = "Portal A points" }
-WF.main.run_in_game{ layer = "Portal B", prefix = "PRJ_", points_parent = "Portal B points" }
+WF.portal.update{ layer = "Portal A", prefix = "PRJ_", points_parent = "Portal A points" }
+WF.portal.update{ layer = "Portal B", prefix = "PRJ_", points_parent = "Portal B points" }
 ```
 
 Names are looked up only **below** each layer (`wl_get_object_below`), so the
@@ -327,11 +334,11 @@ independently.
 
 ### Hand-built hierarchy: restoring the content image
 
-For boxes built by hand (not by `run_in_game`), compute the inverse chain from
+For boxes built by hand (not by `portal.update`), compute the inverse chain from
 the boxes' **current options** in the game:
 
 ```lua
-WF.unreal_adapter.restore_image{
+WF.portal.restore_image{
   boxes = { "Box A", "Box B" },   -- outermost first, found below opts.layer
   image = "Picture",             -- a UIRenderTarget; spawned if missing
   image_options = { string = { Image = "..." } },  -- extra options, color etc.
@@ -408,7 +415,7 @@ options = {
 
 ---
 
-## 5. All `run_in_game` options
+## 5. All `portal.update` options
 
 | key | default | meaning |
 |---|---|---|
@@ -432,7 +439,7 @@ options = {
 
 ## 6. Error codes
 
-`run_in_game` / `solve` return `{status = "error", stage, code, message}`.
+`portal.update` / `solve` return `{status = "error", stage, code, message}`.
 Nothing is written to the UI for an invalid result.
 
 | code | stage | what it means |
@@ -460,13 +467,13 @@ Nothing is written to the UI for an invalid result.
 ## 7. Troubleshooting
 
 - **"point_001 not found"** — the point props exist in the scene; check the
-  names (exact case), `points_parent`, and that `run_in_game` runs after the
+  names (exact case), `points_parent`, and that `portal.update` runs after the
   bundle. Engine errors now come back as `engine_error`, not "not found".
 - **The cut is a small triangle near a corner** — you passed `near = 10`; the
   portal is a UI cut-out, use `near = 0.01` (default).
 - **`spawn_quota` on the first frame** — expected; the chain rebuilds over a
   few frames.
-- **The image is offset when scaled** — check the UI scale: the adapter reads
+- **The image is offset when scaled** — check the UI scale: `portal` reads
   `wl_get_ui_scale()`; a hand-built chain must use the same `root`/`base` model.
 - **Shear angles near 89°** — some matrices cannot be expressed with rotation 0;
   set `model.mode = "optimal"` (minimizes the largest shear) or `"rotation"`.

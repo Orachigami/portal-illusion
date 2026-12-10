@@ -2,10 +2,10 @@
 -- (the game Lua has no require/load/dofile). Run from the project root:
 --   lua tools/build_bundle.lua
 -- In the game, execute the bundle once; it defines the global table WF:
---   WF.main.solve(input), WF.main.run_in_game(opts), WF.unreal_adapter.remove_chain("PRJ_")
+--   WF.main.solve(input), WF.portal.update(opts), WF.portal.remove_chain("PRJ_")
 
 local order = { "vector", "matrix", "polygon_clip", "polygon", "projection",
-                "parallelogram", "frame_solver", "unreal_adapter", "main" }
+                "parallelogram", "frame_solver", "portal", "main" }
 
 local function read(path)
   local f = assert(io.open(path, "rb"))

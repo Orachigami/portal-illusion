@@ -147,3 +147,39 @@ Format: `- [x] <task>` (done) / `- [ ] <task>` (in progress or blocked, with a n
 - [x] 3. Passing api = _G is redundant: the global context is shared between all scripts in the game.
   - Done: the `api` option is removed from `run_in_game` and `restore_image`, and from the README. Passing it does nothing.
 - Common: tests 7323/0 (`docs/test_results.txt`), bundle rebuilt, sandbox check passed. Not verified in the game yet.
+
+## 2026-12-10 14:15
+
+- [x] Refactoring (REFACTORING.md): the in-game path becomes the real path, the adapter becomes a test-only
+  seam, and the bundle does no load-time function checks or reassignments.
+  - Done 1 (src/unreal_adapter.lua → src/portal.lua, src/main.lua): the per-frame loop is `portal.update(opts)`
+    (`WF.portal.update{ layer = ..., prefix = ... }`), `portal.apply(result, opts)` validates the result and
+    then writes the chain; the loop body and the point discovery are local to `portal`. `main` lost
+    `run_in_game`, `run_in_game_unprotected`, `apply` and `discover_points`, so it is geometry only
+    (`solve` / `reconstruct` / `restore_image` / `validate_result` / `plane_state`), names no `wl_*`
+    function and never requires `portal`. `main.apply` is gone — the only write path is `portal.apply`.
+  - Decision: no `run_in_game` alias is shipped. The game prop code has to call `WF.portal.update` in the
+    same step in which the rebuilt bundle is re-executed (not done here: no live game run).
+  - Done 2 (src/vector.lua): `GAME_FUNCTIONS`, the `lua_impl` re-export, `bind_game`, `use_game_functions`,
+    the load-time call and `using_game_functions` are removed — pure Lua is the single vector implementation,
+    and the header comment says so. `atan2`, `to3` and all 2D/3D ops stay.
+  - Done 3 (tools/build_bundle.lua): module order `vector … frame_solver, portal, main`; `WF.portal` replaces
+    `WF.unreal_adapter`; header comment names `WF.portal.update(opts)`. `dist/game_bundle.lua` rebuilt (92292 bytes).
+  - Done 4 (tests): `tests/test_all.lua` imports `portal`; the old calls became `portal.apply(res, {...})` and
+    `portal.update({...})`, and the "game functions bound as callable objects" test now exercises the `portal`
+    path against the fake engine. The "vector: game wl_vector_* backend (mocked)" test and `cases.install_vector_mocks`
+    are removed; the float32 coverage is replaced, not dropped: `cases.float32_engine()` rounds the engine's real
+    inputs and stored values (`wl_get_object_position`, `wl_get_camera_position` / `wl_get_camera_rotation`,
+    `wl_get_ui_scale`, `wl_set/get_object_float_option`) and every named scene runs through `portal.update` —
+    all 9 solve (worst self-check 2.8e-5 px, worst frame-corner error 7.2e-13 px, worst error from the options
+    the engine really kept 6.3e-5 px, inside `VERIFY_TOL = 1e-3` / `max_corner_error = 1e-4`).
+    `tests/sandbox_check.lua` uses `WF.portal.apply(r, { prefix = "SB_" })`.
+  - Done 5 (docs): `DOCUMENTATION.md` (every use renamed, § 5 is now "All `portal.update` options", the
+    `prev_camera` example calls `WF.portal.read_camera()`, plus a "Renamed 2026-12-10" note in § 3 Step 1),
+    `DEVELOPER.md` (layout, bundle order and the `portal` ↔ `main` direction, § 5 module list with the new
+    "Loop:" entry, § 6 has no vector functions, § 7 the float32 engine mock, § 9 the single-engine-seam
+    convention), `README.md` (layout, "Vector math", the "In the game" snippet, the verified section). New
+    results in `docs/test_results.txt`; the old LuaJIT record, including the 5.5e-5 px vector-mock line, stays as
+    history.
+  - Common: tests 7343/0, bundle rebuilt, sandbox check passed, examples regenerated. Nothing was run in the
+    game; the live entry point is now `WF.portal.update`.

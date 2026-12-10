@@ -159,7 +159,7 @@ end
 
 -- ------------------------------------------------------------ fake engine
 
--- Removes every wl_* global (fake engine functions and vector mocks).
+-- Removes every wl_* global (fake engine functions and the float32 wrappers).
 function cases.uninstall()
   local names = {}
   for k in pairs(_G) do
@@ -168,31 +168,59 @@ function cases.uninstall()
   for i = 1, #names do _G[names[i]] = nil end
 end
 
--- Game vector functions emulated with the pure-Lua implementation.
--- round = optional function applied to every component/number result
--- (for example float32 rounding, to see the effect of single precision).
-function cases.install_vector_mocks(round)
-  local L = vector.lua_impl
-  local r = round or function(x) return x end
-  local function V(v) return { x = r(v.x), y = r(v.y), z = r(v.z or 0) } end
-  local function Z(v) return { x = v.x, y = v.y, z = v.z or 0 } end
-  wl_make_vector = function(x, y, z) return V({ x = x, y = y, z = z }) end
-  wl_vector_add = function(a, b) return V(L.add3(Z(a), Z(b))) end
-  wl_vector_subtract = function(a, b) return V(L.sub3(Z(a), Z(b))) end
-  wl_vector_multiply = function(a, s) return V(L.scale3(Z(a), s)) end
-  wl_vector_dot = function(a, b) return r(L.dot3(Z(a), Z(b))) end
-  wl_vector_cross = function(a, b) return V(L.cross3(Z(a), Z(b))) end
-  wl_vector_length = function(a)
-    local v = Z(a)
-    return r(math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z))
+-- Single-precision rounding, the way the engine stores a float (24-bit mantissa).
+local function f32(x)
+  if type(x) ~= "number" then return x end
+  if x == 0 or x ~= x or x == math.huge or x == -math.huge then return x end
+  local m, e = math.frexp(x)
+  return math.ldexp(math.floor(m * 16777216 + 0.5) / 16777216, e)
+end
+
+-- Wraps the wl_* functions through which numbers enter and leave the engine, so
+-- the fake engine behaves single-precision: object positions, camera position and
+-- rotation, the UI scale, and every float option it stores (write + read-back).
+-- vector.lua is pure Lua, so these engine inputs are the only single-precision
+-- exposure in the game path. Call it after cases.fake_engine() and after the
+-- point / camera functions are installed, then run portal.update as usual.
+function cases.float32_engine()
+  if wl_get_object_position then
+    local prev = wl_get_object_position
+    wl_get_object_position = function(o)
+      local p = prev(o)
+      if p == nil then return nil end
+      return { x = f32(p.x), y = f32(p.y), z = f32(p.z) }
+    end
   end
-  wl_vector_normalize = function(a)
-    local v = Z(a)
-    local l = math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
-    return V({ x = v.x / l, y = v.y / l, z = v.z / l })
+  if wl_get_camera_position then
+    local prev = wl_get_camera_position
+    wl_get_camera_position = function()
+      local p = prev()
+      if p == nil then return nil end
+      return { x = f32(p.x), y = f32(p.y), z = f32(p.z) }
+    end
   end
-  wl_vector_distance = function(a, b) return wl_vector_length(L.sub3(Z(a), Z(b))) end
-  wl_vector_lerp = function(a, b, t) return V(L.lerp3(Z(a), Z(b), t)) end
+  if wl_get_camera_rotation then
+    local prev = wl_get_camera_rotation
+    wl_get_camera_rotation = function()
+      local r = prev()
+      if r == nil then return nil end
+      return { x = f32(r.x), y = f32(r.y), z = f32(r.z) }
+    end
+  end
+  if wl_get_ui_scale then
+    local prev = wl_get_ui_scale
+    wl_get_ui_scale = function() return f32(prev()) end
+  end
+  -- the engine keeps a float, so a value it is given is stored rounded and every
+  -- later read (write_and_verify, restore_image) sees the rounded value
+  if wl_set_object_float_option then
+    local prev = wl_set_object_float_option
+    wl_set_object_float_option = function(o, k, v) return prev(o, k, f32(v)) end
+  end
+  if wl_get_object_float_option then
+    local prev = wl_get_object_float_option
+    wl_get_object_float_option = function(o, k) return f32(prev(o, k)) end
+  end
 end
 function cases.fake_engine()
   -- objects[name] = latest live object with that name; fake.all = every object

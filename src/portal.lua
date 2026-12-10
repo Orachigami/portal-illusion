@@ -1,11 +1,16 @@
--- unreal_adapter.lua : Wild Life (Unreal Engine) UI integration.
+-- portal.lua : Wild Life (Unreal Engine) portal integration.
 --
--- The only module that calls wl_* object/UI functions (vector.lua may use the
--- wl_vector_* math functions). The game functions are called directly: the Lua
--- global context is shared by every script in the game, so they are always
--- reachable. Tests install a fake engine as globals (tests/cases.lua).
--- Engine errors are raised as Lua errors; main.run_in_game catches them and
--- returns code "engine_error".
+-- The only module that calls wl_* object/UI functions; it is the boundary the
+-- tests replace with a fake engine (tests/cases.lua installs the same wl_*
+-- globals, so this module runs against them unchanged). The game functions are
+-- called directly: the Lua global context is shared by every script in the game,
+-- so they are always reachable. Engine errors are raised as Lua errors;
+-- portal.update catches them and returns code "engine_error".
+--
+-- portal.update(opts) is the per-frame loop: it reads the camera and the point
+-- objects, calls main.solve, then portal.apply writes the UI chain. It is the
+-- game-facing entry point: WF.portal.update{ layer = ..., prefix = ... }.
+-- main.lua holds no game loop: it is geometry only.
 --
 -- Chain built under the portal's own UI layer (found or spawned, default name
 -- "Portal UI Layer"):
@@ -24,10 +29,12 @@
 local vector = require("vector")
 local matrix = require("matrix")
 local frame_solver = require("frame_solver")
+local projection = require("projection")
+local main = require("main")
 
-local unreal_adapter = {}
+local portal = {}
 
-unreal_adapter.config = {
+portal.config = {
   layer_name = "Portal UI Layer",
   layer_prop = "UILayer",
   box_prop = "UIVerticalBox",
@@ -49,45 +56,51 @@ unreal_adapter.config = {
 
 local function err(code, message) return nil, { code = code, message = message } end
 
+-- Error result shape, as in main.solve: { status, stage, code, message }.
+local function fail(stage, e)
+  return { status = "error", stage = stage, code = e and e.code or "unknown", message = e and e.message or "",
+           behind_camera = e and e.behind_camera }
+end
+
 -- ---------------------------------------------------------------- reading
 
 -- Game object named `name` (anywhere in the scene), or nil.
-function unreal_adapter.find(name)
+function portal.find(name)
   return wl_get_object(name)
 end
 
 -- Object named `name` somewhere below `parent` (any depth); nil when absent.
 -- parent = nil searches the whole scene.
-function unreal_adapter.find_below(name, parent)
-  if parent == nil then return unreal_adapter.find(name) end
+function portal.find_below(name, parent)
+  if parent == nil then return portal.find(name) end
   return wl_get_object_below(name, parent)
 end
 
 -- false when the engine says the object is gone (deleted).
-function unreal_adapter.is_valid(obj)
+function portal.is_valid(obj)
   if obj == nil then return false end
   return wl_is_object_valid(obj) ~= false
 end
 
 -- Point object, optionally only below opts.points_parent.
-function unreal_adapter.find_point(name, opts)
+function portal.find_point(name, opts)
   local parent_name = opts and opts.points_parent
   if parent_name then
-    local parent = unreal_adapter.find(parent_name)
+    local parent = portal.find(parent_name)
     if not parent then return nil, nil end
-    return unreal_adapter.find_below(name, parent)
+    return portal.find_below(name, parent)
   end
-  return unreal_adapter.find(name)
+  return portal.find(name)
 end
 
 -- The portal's UI layer: opts.layer (name) or config.layer_name.
 -- create = true spawns a UILayer with that name when none exists.
 -- Returns layer, layer_name  |  nil, { code, message } (missing_layer / spawn_quota).
-function unreal_adapter.get_layer(opts, create)
-  local cfg = unreal_adapter.config
+function portal.get_layer(opts, create)
+  local cfg = portal.config
   local name = (opts and opts.layer) or cfg.layer_name
-  local layer = unreal_adapter.find(name)
-  if layer and unreal_adapter.is_valid(layer) then return layer, name end
+  local layer = portal.find(name)
+  if layer and portal.is_valid(layer) then return layer, name end
   if not create then return err("missing_layer", "UI layer '" .. name .. "' not found") end
   layer = wl_editor_spawn_prop(cfg.layer_prop, name)
   if not layer then return err("spawn_quota", "could not spawn UI layer '" .. name .. "'; run again next frame") end
@@ -95,30 +108,30 @@ function unreal_adapter.get_layer(opts, create)
 end
 
 -- cache[layer_name .. "|" .. prefix] = { layer, boxes = {...}, image, render_w, render_h }
-unreal_adapter.cache = {}
-function unreal_adapter.clear_cache() unreal_adapter.cache = {} end
+portal.cache = {}
+function portal.clear_cache() portal.cache = {} end
 
-function unreal_adapter.read_viewport()
+function portal.read_viewport()
   local w = wl_get_screen_width()
   local h = wl_get_screen_height()
   return { width = w, height = h }
 end
 
 -- UI Layer local space -> screen. The UI scale divides layout units.
-function unreal_adapter.ui_scale()
+function portal.ui_scale()
   local s = wl_get_ui_scale()
   if not vector.is_finite(s) or s <= 0 then s = 1 end
   return s
 end
 
-function unreal_adapter.root_transform()
-  local s = unreal_adapter.ui_scale()
+function portal.root_transform()
+  local s = portal.ui_scale()
   return matrix.affine_scale(s, s)
 end
 
 -- Size of a screen-filling widget in layout units.
-function unreal_adapter.layout_size()
-  local vp, s = unreal_adapter.read_viewport(), unreal_adapter.ui_scale()
+function portal.layout_size()
+  local vp, s = portal.read_viewport(), portal.ui_scale()
   if not (vector.is_finite(vp.width) and vector.is_finite(vp.height)) then return vp end
   return { width = vp.width / s, height = vp.height / s }
 end
@@ -129,11 +142,11 @@ end
 -- offsets and the frame corners all depend on that size.
 -- Values already given by the caller are kept; a caller-supplied root means the
 -- caller describes the layout, so base is not derived then.
-function unreal_adapter.ui_model(model, viewport)
+function portal.ui_model(model, viewport)
   local m = {}
   for k, v in pairs(model or {}) do m[k] = v end
   if m.root == nil then
-    local s = unreal_adapter.ui_scale()
+    local s = portal.ui_scale()
     m.root = matrix.affine_scale(s, s)
     if m.base == nil then
       m.base = { x = 0, y = 0, w = (m.width or viewport.width) / s, h = (m.height or viewport.height) / s }
@@ -143,7 +156,7 @@ function unreal_adapter.ui_model(model, viewport)
 end
 
 -- wl_get_camera_rotation() returns (roll, pitch, yaw) in (x, y, z) — verified live.
-function unreal_adapter.read_camera()
+function portal.read_camera()
   local p = wl_get_camera_position()
   local r = wl_get_camera_rotation()
   if not (p and r) then return nil end
@@ -153,10 +166,10 @@ end
 
 -- World positions of the named point objects, in the given order.
 -- opts = { points_parent? }. Returns { {x,y,z}, ... } | nil, { code, message }.
-function unreal_adapter.read_points(names, opts)
+function portal.read_points(names, opts)
   local pts = {}
   for i = 1, #names do
-    local o = unreal_adapter.find_point(names[i], opts)
+    local o = portal.find_point(names[i], opts)
     if not o then return err("invalid_points", "object '" .. tostring(names[i]) .. "' not found") end
     local p = wl_get_object_position(o)
     if not p then return err("invalid_points", "cannot read position of '" .. names[i] .. "'") end
@@ -165,9 +178,9 @@ function unreal_adapter.read_points(names, opts)
   return pts
 end
 
-function unreal_adapter.read_params(obj)
+function portal.read_params(obj)
   local out = {}
-  for k, opt in pairs(unreal_adapter.config.option_map) do
+  for k, opt in pairs(portal.config.option_map) do
     out[k] = wl_get_object_float_option(obj, opt)
   end
   return out
@@ -175,12 +188,12 @@ end
 
 -- ---------------------------------------------------------------- writing
 
-function unreal_adapter.write_params(obj, params)
+function portal.write_params(obj, params)
   for i = 1, #frame_solver.PARAM_NAMES do
     local k = frame_solver.PARAM_NAMES[i]
     if not vector.is_finite(params[k]) then return err("invalid_numbers", k .. " is not finite") end
   end
-  local map = unreal_adapter.config.option_map
+  local map = portal.config.option_map
   for i = 1, #frame_solver.PARAM_NAMES do
     local k = frame_solver.PARAM_NAMES[i]
     wl_set_object_float_option(obj, map[k], params[k])
@@ -189,14 +202,14 @@ function unreal_adapter.write_params(obj, params)
 end
 
 -- Writes, reads back and compares.
-function unreal_adapter.write_and_verify(obj, params)
-  local ok, e = unreal_adapter.write_params(obj, params)
+function portal.write_and_verify(obj, params)
+  local ok, e = portal.write_params(obj, params)
   if not ok then return nil, e end
-  local back = unreal_adapter.read_params(obj)
+  local back = portal.read_params(obj)
   for i = 1, #frame_solver.PARAM_NAMES do
     local k = frame_solver.PARAM_NAMES[i]
     local b = back[k]
-    if type(b) ~= "number" or math.abs(b - params[k]) > unreal_adapter.config.readback_tol * (1 + math.abs(params[k])) then
+    if type(b) ~= "number" or math.abs(b - params[k]) > portal.config.readback_tol * (1 + math.abs(params[k])) then
       return err("readback_mismatch", string.format("%s: wrote %.6g, read %s", k, params[k], tostring(b)))
     end
   end
@@ -206,7 +219,7 @@ end
 -- Finds `name` below `layer` or spawns it (spawned props start at the root;
 -- the caller parents them). Returns obj, spawned.
 local function get_or_spawn(prop, name, layer)
-  local o = unreal_adapter.find_below(name, layer)
+  local o = portal.find_below(name, layer)
   if o then return o, false end
   o = wl_editor_spawn_prop(prop, name)
   if not o then return nil, false end
@@ -214,11 +227,11 @@ local function get_or_spawn(prop, name, layer)
 end
 
 local function cached_chain(key, n)
-  local c = unreal_adapter.cache[key]
+  local c = portal.cache[key]
   if not c or #c.boxes ~= n then return nil end
-  if not unreal_adapter.is_valid(c.layer) or not unreal_adapter.is_valid(c.image) then return nil end
+  if not portal.is_valid(c.layer) or not portal.is_valid(c.image) then return nil end
   for i = 1, n do
-    if not unreal_adapter.is_valid(c.boxes[i]) then return nil end
+    if not portal.is_valid(c.boxes[i]) then return nil end
   end
   return c
 end
@@ -226,9 +239,9 @@ end
 -- Makes sure the nested chain of n boxes + render target exists with the right
 -- parents below the portal's layer (spawning the layer if it was deleted).
 -- opts = { layer = "Portal UI Layer" }. Returns chain table or nil, err.
-function unreal_adapter.ensure_chain(prefix, n, opts)
-  local cfg = unreal_adapter.config
-  local layer, lname = unreal_adapter.get_layer(opts, true)
+function portal.ensure_chain(prefix, n, opts)
+  local cfg = portal.config
+  local layer, lname = portal.get_layer(opts, true)
   if not layer then return nil, lname end
   local key = lname .. "|" .. prefix
   local c = cached_chain(key, n)
@@ -254,33 +267,44 @@ function unreal_adapter.ensure_chain(prefix, n, opts)
   if spawned then
     -- a new render target starts with the screen size (TASKS 2026-12-04 #6),
     -- in layout units: screen / ui_scale
-    local vp = unreal_adapter.layout_size()
+    local vp = portal.layout_size()
     if vector.is_finite(vp.width) and vector.is_finite(vp.height) then
-      unreal_adapter.set_render_size(img, vp.width, vp.height)
+      portal.set_render_size(img, vp.width, vp.height)
       chain.render_w, chain.render_h = math.floor(vp.width + 0.5), math.floor(vp.height + 0.5)
     end
   end
   -- surplus boxes from an earlier, longer chain are removed (only below this layer)
   local k = n + 1
   while k <= n + 256 do
-    local extra = unreal_adapter.find_below(prefix .. k, layer)
+    local extra = portal.find_below(prefix .. k, layer)
     if not extra then break end
     wl_editor_delete_object(extra)
     k = k + 1
   end
-  unreal_adapter.cache[key] = chain
+  portal.cache[key] = chain
   return chain
 end
 
--- Applies a main.solve result.
+-- Writes a validated main.solve result to the chain (boxes + render target).
 -- opts = { layer = "Portal UI Layer", prefix = "PRJ_", color = {r,g,b,a}, verify = true }
-function unreal_adapter.apply_chain(result, opts)
+-- Returns true, chain  |  false, { code, message }. Nothing is written when the
+-- result fails main.validate_result (invalid_result), or when the chain cannot be
+-- built (missing_layer / spawn_quota).
+function portal.apply(result, opts)
+  local ok, m = main.validate_result(result)
+  if not ok then return false, { code = "invalid_result", message = m } end
+  return portal.apply_chain(result, opts)
+end
+
+-- Applies a solved result to the chain. Called through portal.apply so that
+-- every write path validates first; the result must have status "ok".
+function portal.apply_chain(result, opts)
   opts = opts or {}
-  local cfg = unreal_adapter.config
+  local cfg = portal.config
   local prefix = opts.prefix or "PRJ_"
-  local chain, e = unreal_adapter.ensure_chain(prefix, #result.frames, opts)
+  local chain, e = portal.ensure_chain(prefix, #result.frames, opts)
   if not chain then return false, e end
-  local write = (opts.verify == false) and unreal_adapter.write_params or unreal_adapter.write_and_verify
+  local write = (opts.verify == false) and portal.write_params or portal.write_and_verify
   for i = 1, #result.frames do
     local ok, we = write(chain.boxes[i], result.frames[i].params)
     if not ok then we.message = prefix .. i .. ": " .. we.message; return false, we end
@@ -290,11 +314,11 @@ function unreal_adapter.apply_chain(result, opts)
   if cfg.set_image_size then
     local w, h = math.floor(result.image.width + 0.5), math.floor(result.image.height + 0.5)
     if chain.render_w ~= w or chain.render_h ~= h then
-      unreal_adapter.set_render_size(chain.image, w, h)
+      portal.set_render_size(chain.image, w, h)
       chain.render_w, chain.render_h = w, h
     end
   end
-  unreal_adapter.style_image(chain.image, opts)
+  portal.style_image(chain.image, opts)
   if chain.hidden ~= false then
     wl_set_object_visibility(chain.boxes[1] or chain.image, true, true)
     chain.hidden = false
@@ -303,21 +327,21 @@ function unreal_adapter.apply_chain(result, opts)
 end
 
 -- RenderWidth / RenderHeight are integer options of UIRenderTarget.
-function unreal_adapter.set_render_size(obj, w, h)
+function portal.set_render_size(obj, w, h)
   wl_set_object_integer_option(obj, "RenderWidth", math.floor(w + 0.5))
   wl_set_object_integer_option(obj, "RenderHeight", math.floor(h + 0.5))
 end
 
 -- Shows or hides the whole chain (first box and everything under it).
 -- opts = { layer = ... }. Returns true if a chain object was found.
-function unreal_adapter.set_chain_visible(prefix, visible, opts)
+function portal.set_chain_visible(prefix, visible, opts)
   prefix = prefix or "PRJ_"
-  local layer, lname = unreal_adapter.get_layer(opts, false)
+  local layer, lname = portal.get_layer(opts, false)
   if not layer then return false end
-  local root = unreal_adapter.find_below(prefix .. "1", layer) or unreal_adapter.find_below(prefix .. "IMG", layer)
+  local root = portal.find_below(prefix .. "1", layer) or portal.find_below(prefix .. "IMG", layer)
   if not root then return false end
   wl_set_object_visibility(root, visible, true)
-  local c = unreal_adapter.cache[lname .. "|" .. prefix]
+  local c = portal.cache[lname .. "|" .. prefix]
   if c then c.hidden = not visible end
   return true
 end
@@ -326,13 +350,13 @@ end
 -- unless opts.color is given. Protected options (ReferenceCamera, URL) are
 -- never written.
 -- opts.image_options = { float = {...}, integer = {...}, string = {...}, bool = {...} }
-function unreal_adapter.style_image(img, opts)
+function portal.style_image(img, opts)
   opts = opts or {}
   local c = opts.color
   if c then wl_set_object_color_option(img, "Color", wl_make_color(c.r, c.g, c.b, c.a)) end
   local extra = opts.image_options
   if extra then
-    local protected = unreal_adapter.config.protected_options
+    local protected = portal.config.protected_options
     local function each(t, setter)
       for k, v in pairs(t or {}) do
         if not protected[k] then setter(img, k, v) end
@@ -354,12 +378,12 @@ end
 --     or { boxes = {"Box A", "Box B"}, image = "My Image" }
 --     + image_rect = {x,y,w,h} (screen rect for the restored image, default viewport),
 --       model = {...} (pivot, base, mode ...), color, image_options, verify
-function unreal_adapter.restore_image(opts)
+function portal.restore_image(opts)
   opts = opts or {}
-  local cfg = unreal_adapter.config
+  local cfg = portal.config
   -- the layer is optional here (hand-built hierarchies): without it names are global
-  local layer = unreal_adapter.get_layer(opts, false)
-  local function lookup(name) return unreal_adapter.find_below(name, layer) end
+  local layer = portal.get_layer(opts, false)
+  local function lookup(name) return portal.find_below(name, layer) end
   local names = opts.boxes
   if not names then
     names = {}
@@ -372,7 +396,7 @@ function unreal_adapter.restore_image(opts)
     local b = lookup(names[i])
     if not b then return false, { code = "missing_box", message = "box '" .. tostring(names[i]) .. "' not found" } end
     boxes[i] = b
-    params[i] = unreal_adapter.read_params(b)
+    params[i] = portal.read_params(b)
   end
   local parent = boxes[#boxes] or layer
   if not parent then return false, { code = "missing_layer", message = "no parent for the image" } end
@@ -380,47 +404,47 @@ function unreal_adapter.restore_image(opts)
   local img, spawned = get_or_spawn(cfg.image_prop, image_name, layer)
   if not img then return false, { code = "spawn_quota", message = "could not spawn " .. image_name } end
   if spawned then
-    local vp0 = unreal_adapter.layout_size()
+    local vp0 = portal.layout_size()
     if vector.is_finite(vp0.width) and vector.is_finite(vp0.height) then
-      unreal_adapter.set_render_size(img, vp0.width, vp0.height)
+      portal.set_render_size(img, vp0.width, vp0.height)
     end
   end
   if wl_get_object_parent(img) ~= parent then wl_set_object_parent(img, parent) end
   wl_set_object_integer_option(img, "HorizontalAlignment", cfg.image_alignment)
   wl_set_object_integer_option(img, "VerticalAlignment", cfg.image_alignment)
 
-  local vp = unreal_adapter.read_viewport()
-  local m = unreal_adapter.ui_model(opts.model, vp)
+  local vp = portal.read_viewport()
+  local m = portal.ui_model(opts.model, vp)
   m.width, m.height = m.width or vp.width, m.height or vp.height
   m.image_rect = opts.image_rect or m.image_rect
   local model = frame_solver.make_model(m)
   local res, e = frame_solver.restore_image(params, model)
   if not res then return false, e end
-  local write = (opts.verify == false) and unreal_adapter.write_params or unreal_adapter.write_and_verify
+  local write = (opts.verify == false) and portal.write_params or portal.write_and_verify
   local ok, we = write(img, res.params)
   if not ok then return false, we end
   if cfg.set_image_size then
-    unreal_adapter.set_render_size(img, res.width, res.height)
+    portal.set_render_size(img, res.width, res.height)
   end
-  unreal_adapter.style_image(img, opts)
+  portal.style_image(img, opts)
   return true, res
 end
 
 -- Removes the chain (boxes and render target) below the portal's layer.
 -- opts = { layer = ..., remove_layer = false }
 -- Returns the number of deleted objects.
-function unreal_adapter.remove_chain(prefix, opts)
+function portal.remove_chain(prefix, opts)
   prefix = prefix or "PRJ_"
   local removed = 0
-  local layer, lname = unreal_adapter.get_layer(opts, false)
+  local layer, lname = portal.get_layer(opts, false)
   if not layer then return 0 end
-  unreal_adapter.cache[lname .. "|" .. prefix] = nil
-  local img = unreal_adapter.find_below(prefix .. "IMG", layer)
+  portal.cache[lname .. "|" .. prefix] = nil
+  local img = portal.find_below(prefix .. "IMG", layer)
   if img then wl_editor_delete_object(img); removed = removed + 1 end
   local found = {}
   local k = 1
   while k <= 256 do
-    local b = unreal_adapter.find_below(prefix .. k, layer)
+    local b = portal.find_below(prefix .. k, layer)
     if not b then break end
     found[#found + 1] = b
     k = k + 1
@@ -436,4 +460,114 @@ function unreal_adapter.remove_chain(prefix, opts)
   return removed
 end
 
-return unreal_adapter
+-- ---------------------------------------------------------------- the per-frame loop
+
+-- Point objects for the update: explicit names, or point_001, point_002, ...
+-- for as long as they exist (so 3, 5, 6 ... points work without listing them).
+local function discover_points(opts)
+  if opts.point_names then return opts.point_names end
+  local prefix = opts.point_prefix or "point_"
+  local names = {}
+  for k = 1, projection.MAX_POINTS do
+    local name = prefix .. string.format("%03d", k)
+    if not portal.find_point(name, opts) then break end
+    names[k] = name
+  end
+  return names
+end
+
+-- The loop body, kept local: portal.update is the only entry point a game script
+-- needs, and it wraps this in pcall (its opts are documented there).
+local function update_unprotected(opts)
+  opts = opts or {}
+  local names = discover_points(opts)
+  if #names < 3 then
+    return fail("input", { code = "invalid_points",
+      message = "at least 3 point objects are required, found " .. #names ..
+        " (" .. (opts.point_prefix or "point_") .. "001 ...)" })
+  end
+  local points, pe = portal.read_points(names, opts)
+  if not points then return fail("input", pe) end
+  local viewport = portal.read_viewport()
+  -- copy: the caller's options table is reused between runs, so values derived
+  -- from the current resolution must not be stored in it
+  local options = {}
+  for k, v in pairs(opts.options or {}) do options[k] = v end
+  options.model = portal.ui_model(options.model, viewport)
+  local camera = portal.read_camera()
+  local plane = main.plane_state(points, camera and camera.position, opts.prev_camera)
+  if plane and plane.crossed and opts.on_plane_cross then
+    opts.on_plane_cross(plane)
+  end
+  local input = {
+    points = points,
+    camera = camera,
+    projection = opts.projection or { type = "perspective", fov_deg = 90, near = projection.DEFAULT_NEAR },
+    viewport = viewport,
+    options = options,
+  }
+  local result = main.solve(input)
+  result.point_names = names
+  if plane then
+    result.plane_distance = plane.distance
+    result.camera_on_plane = plane.on_plane
+    result.crossed_plane = plane.crossed
+  end
+  if result.status ~= "ok" then
+    -- all points behind the view: hide the chain instead of leaving a stale picture
+    if result.code == "not_visible" and result.behind_camera == #points then
+      result.behind = true
+      if not opts.keep_visible_behind then
+        result.hidden = portal.set_chain_visible(opts.prefix or "PRJ_", false, opts)
+      end
+      if opts.on_behind then opts.on_behind(result) end
+    end
+    return result
+  end
+  local ok, ae = portal.apply(result, opts)
+  if not ok then
+    local f = fail("apply", ae)
+    f.point_names = names
+    if plane then f.plane_distance, f.camera_on_plane, f.crossed_plane = plane.distance, plane.on_plane, plane.crossed end
+    return f
+  end
+  if result.fills_screen and opts.on_fullscreen then opts.on_fullscreen(result) end
+  return result
+end
+
+-- The per-frame entry point: WF.portal.update{ layer = ..., prefix = ... }.
+-- Reads the camera and the points, solves, writes the UI. Call it every frame.
+-- opts = {
+--   layer        = "Portal UI Layer",  UI layer of THIS portal; found or spawned (UILayer)
+--   prefix       = "PRJ_",             box / render target names, searched only below the layer
+--   point_names  = {...}               or automatic point_001, point_002, ... (N >= 3)
+--   point_prefix = "point_",           for the automatic search
+--   points_parent = "My Portal",       optional: search the points only below this object
+--   projection   = { type = "perspective", fov_deg = 90, near = 0.01 },
+--   options      = {...}, color, image_options, verify,
+--   keep_visible_behind = false,       true: do not hide the portal when all points are
+--                                     behind the view (it keeps its last written shape)
+--   prev_camera = {x,y,z},             camera position of an earlier frame, kept by the caller
+--                                     (nil on the first frame); enables on_plane_cross
+--   on_plane_cross = function(info),   called when the camera crossed the portal plane
+--                                     between prev_camera and now (see main.plane_state);
+--                                     called before projection, so it also works in
+--                                     frames where the portal is a degenerate sliver
+--   on_behind = function(result),      called on every run in which all points are behind
+--                                     the view (also when keep_visible_behind is true)
+--   on_fullscreen = function(result),  called on every run in which the portal image
+--                                     covers the whole screen, after it was written
+-- }
+-- Returns the main.solve result with added point_names (and plane fields),
+--   plus hidden/behind when the chain was hidden; on error the failing result
+--   with point_names kept. A game-function error is returned as code
+--   "engine_error" with the original message (update protects the caller).
+function portal.update(opts)
+  -- game functions raise Lua errors (for example a missing object option);
+  -- they come back as code "engine_error" instead of stopping the caller
+  local ok, r = pcall(update_unprotected, opts)
+  if ok then return r end
+  return fail("engine", { code = "engine_error", message = tostring(r) })
+end
+
+return portal

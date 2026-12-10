@@ -20,3 +20,26 @@ ok   notes_7g_octagon   vertices 8  frames 2  vertex error 4.55e-13 px
 apply to fake engine: true, boxes 1, image parent ok true
 restore_image: parent scale 2 -> image scale 0.500
 sandbox check passed
+
+# 2026-12-10 14:14 Lua 5.3 (C:\lua\lua53.exe), after the 2026-12-10 portal refactor (not run in the game)
+## tests/test_all.lua (default)
+    (ranges over 200 cases: |offset| <= 1305 px, scale <= 10.80, |shear| <= 59.3 deg)
+    (float32 engine inputs: 9/9 scenes ok, worst self-check 2.8e-005 px, worst corner 7.2e-013 px, stored chain 6.3e-005 px)
+    (portal corner: worst mismatch 0.000% with default near 0.01, 80.0% with near 10)
+    (N-gons: 185 solved, max frames 3:2 5:3 6:3 8:4 12:6, worst 1.1e-012 px)
+
+passed 7343, failed 0
+
+## tests/sandbox_check.lua (WF.portal.apply on the fake engine)
+ok   tilted_inside      vertices 4  frames 2  vertex error 3.41e-013 px
+ok   diamond_8          vertices 8  frames 1  vertex error 4.55e-013 px
+ok   diamond_7          vertices 7  frames 1  vertex error 4.55e-013 px
+ok   corner_triangle    vertices 3  frames 1  vertex error 5.68e-014 px
+ok   near_plane_wall    vertices 6  frames 2  vertex error 2.27e-013 px
+ok   floor_behind_camera vertices 6  frames 2  vertex error 2.27e-013 px
+ok   orthographic       vertices 4  frames 1  vertex error 3.41e-013 px
+ok   covering_screen    vertices 4  frames 0  vertex error 0.00e+000 px
+ok   notes_7g_octagon   vertices 8  frames 2  vertex error 5.97e-013 px
+apply to fake engine: true, boxes 1, image parent ok true
+restore_image: parent scale 2 -> image scale 0.500
+sandbox check passed

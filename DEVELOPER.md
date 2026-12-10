@@ -8,15 +8,15 @@ For portal setup in the game and usage examples, see `DOCUMENTATION.md`.
 ## 1. Repository layout
 
 ```
-src/vector.lua          2D/3D vectors; game wl_vector_* backend when present
+src/vector.lua          2D/3D vectors, pure Lua (no engine vector math, no load-time binding)
 src/matrix.lua          4x4 matrices, 2D affine maps (mul, inverse, singular check)
 src/polygon.lua         normalize, convexity, half-planes, containment, border edges
 src/polygon_clip.lua    Sutherland-Hodgman: homogeneous (clip space) and 2D half-planes
 src/projection.lua      camera basis, perspective/orthographic, clipping, divide, pixels
 src/parallelogram.lua   polygon -> strips -> paired parallelograms
 src/frame_solver.lua    parallelograms -> relative transforms -> 7 UI options
-src/unreal_adapter.lua  the only module that calls wl_* object/UI functions
-src/main.lua            solve / reconstruct / apply / run_in_game
+src/portal.lua          the only module that calls wl_*: chain + per-frame loop (portal.update)
+src/main.lua            geometry only: solve / reconstruct / restore_image / validate / plane_state
 tools/build_bundle.lua  -> dist/game_bundle.lua (single chunk, no require needed)
 tools/make_examples.lua -> examples/*.svg + *.txt
 tests/test_all.lua      automated tests
@@ -26,13 +26,16 @@ tests/sandbox_check.lua runs the bundle with the game sandbox's missing function
 
 Module dependency order (the bundle order):
 `vector → matrix → polygon_clip → polygon → projection → parallelogram →
-frame_solver → unreal_adapter → main`. Each module is a table returned at the
-end of the file; internal helpers are `local` functions.
+frame_solver → portal → main`. Each module is a table returned at the
+end of the file; internal helpers are `local` functions. `portal` requires
+`main` (solve, plane_state) and `projection`; `main` never requires `portal`,
+so there is no cycle — the bundle's `require` is lazy, which is what lets
+`portal` sit before `main` in that list.
 
 ## 2. Build, run, test
 
 ```bash
-lua tests/test_all.lua                # 7,323 checks by default
+lua tests/test_all.lua                # 7,343 checks by default
 SEEDS=5000 lua tests/test_all.lua     # more random scenes
 lua tools/build_bundle.lua            # -> dist/game_bundle.lua
 lua tests/sandbox_check.lua           # bundle under sandbox constraints
@@ -48,9 +51,12 @@ The code uses only the subset shared by Lua 5.1, LuaJIT and 5.3, plus
 `vector.atan2` replaces `math.atan2`; the bundle supplies its own `require`.
 `tests/sandbox_check.lua` runs the bundle with the missing functions removed.
 
-**Float32:** the engine may compute vector math in single precision. All tests
-run against float32-rounded mocks of the game vector functions; the worst
-self-check is 5.5e-5 px, all named scenes solve.
+**Float32:** vector math is pure Lua, so single precision can only enter through the
+values the engine hands us and the float options it stores. `cases.float32_engine()`
+rounds exactly those (object positions, camera position/rotation, UI scale,
+`wl_set/get_object_float_option`); with it installed every named scene still solves
+through `portal.update` (worst self-check 2.8e-5 px, worst error after the engine
+round trip 6.3e-5 px).
 
 ## 3. Pipeline (main.solve)
 
@@ -103,7 +109,7 @@ R  = [[cos, −sin], [sin, cos]]            degrees, positive = clockwise on scr
 T  = (XPositionOffset, YPositionOffset)    in the PARENT's local units
 ```
 
-- `A_k = root ∘ G_1 ∘ … ∘ G_k` (`root` = UI scale at scale 1 … ; the adapter
+- `A_k = root ∘ G_1 ∘ … ∘ G_k` (`root` = UI scale at scale 1 … ; `portal.ui_model`
   fills `root = scale(s, s)` and `base = viewport / s` from `wl_get_ui_scale()`).
 - Decomposing `M` into options (`model.mode`):
   - `"auto"` (default): rotation 0 + both shears while both stay ≤
@@ -128,12 +134,9 @@ T  = (XPositionOffset, YPositionOffset)    in the PARENT's local units
   len3, lerp3, norm3, finite3`. Zero vectors: `norm* → nil`.
 - `vector.to3(p)` — accepts `{x=,y=,z=}` or `{1,2,3}`; fresh table or nil.
 - `vector.fmt2(a)` — `"(x, y)"` with 3 decimals.
-- `vector.lua_impl` — the pure-Lua versions (mocks in tests).
-- `vector.GAME_FUNCTIONS` — the 10 `wl_vector_*` names.
-- `vector.use_game_functions(on)` — binds the engine functions when all exist
-  (2D vectors get `z = 0`; cross2 reads `.z`); returns whether the game
-  backend is in use. Called at load: `vector.using_game_functions` tells the
-  mode.
+- Pure Lua only: no `lua_impl` export, no `GAME_FUNCTIONS` list, no
+  `use_game_functions` / `using_game_functions` — the engine's `wl_vector_*` math
+  is never called, and nothing is rebound at load time.
 
 ### matrix.lua
 
@@ -228,12 +231,13 @@ T  = (XPositionOffset, YPositionOffset)    in the PARENT's local units
 - `restore_image(parent_params_list, model)` — same, from the boxes' option
   tables (outermost first; missing values default to 1/0).
 
-### unreal_adapter.lua
+### portal.lua
 
-The only module calling `wl_*` object/UI functions (vector.lua may use
-`wl_vector_*`). Game functions are globals; the game's Lua context is shared
-by every script. Engine errors are Lua errors; `main.run_in_game` catches them
-as `engine_error`.
+The only module that references a `wl_*` name; it is the seam the tests replace
+with the fake engine, which installs the same globals (`vector.lua` is pure Lua).
+Game functions are globals; the game's Lua context is shared by every script.
+Engine errors are Lua errors; `portal.update` catches them as `engine_error`.
+`portal` owns the whole game loop, and `main` never requires it.
 
 - `config` — `layer_name = "Portal UI Layer"`, `layer_prop = "UILayer"`,
   `box_prop = "UIVerticalBox"`, `image_prop = "UIRenderTarget"`,
@@ -259,20 +263,31 @@ as `engine_error`.
   changed), shows the chain. `set_chain_visible(prefix, visible, opts)`,
   `remove_chain(prefix, opts)` (returns the number deleted),
   `restore_image(opts)` (hand-built chains), `clear_cache()`.
+- Loop: `portal.apply(result, opts)` — `main.validate_result` first (nothing
+  written when it fails: `invalid_result`), then `apply_chain`. `portal.update(opts)`
+  is the per-frame entry point (`WF.portal.update{ layer = …, prefix = … }`):
+  point discovery (`point_001, point_002, …` while they exist) → `read_points` →
+  `read_viewport` → `ui_model` → `read_camera` → `main.plane_state` (fires
+  `on_plane_cross`) → `main.solve` → `portal.apply` → visibility and the
+  `on_behind` / `on_fullscreen` callbacks, all inside one `pcall` so a `wl_*`
+  error comes back as `engine_error`. The loop body is a local function;
+  `portal.update` is the only public entry.
 
 ### main.lua
 
-- `main.solve(input)` / `main.reconstruct(result)` / `main.apply(result,
-  adapter, opts)` / `main.restore_image(parent_params, opts)` /
-  `main.validate_result(result)` / `main.plane_state(points, cam_pos, prev_pos)` /
-  `main.run_in_game(opts)` — signatures, inputs and returns in the source
-  comments and in `DOCUMENTATION.md` § 4–5.
+- `main.solve(input)` / `main.reconstruct(result)` / `main.restore_image(parent_params,
+  opts)` / `main.validate_result(result)` / `main.plane_state(points, cam_pos, prev_pos)`
+  — signatures, inputs and returns in the source comments and in `DOCUMENTATION.md`
+  § 4–5. The game-facing entry points are `portal.apply` and `portal.update`: `main.apply`
+  and `main.run_in_game` are gone, `main` has no `wl_*` knowledge, and it never
+  requires `portal` (only `vector`, `matrix`, `polygon`, `polygon_clip`,
+  `projection`, `parallelogram`, `frame_solver`).
 - Tolerances: `VERIFY_TOL = 1e-3` px (self-check), `FULLSCREEN_TOL = 1e-6`
   relative area (`fills_screen`), `PLANE_EPS = 1e-3` relative (`plane_state`).
 
 ## 6. Game functions used
 
-Object/UI (adapter): `wl_get_object`, `wl_get_object_below`,
+Object/UI (`portal.lua`): `wl_get_object`, `wl_get_object_below`,
 `wl_is_object_valid`, `wl_editor_spawn_prop`, `wl_editor_delete_object`,
 `wl_get_object_parent`, `wl_set_object_parent`,
 `wl_get/set_object_float_option`, `wl_get/set_object_integer_option`,
@@ -280,16 +295,16 @@ Object/UI (adapter): `wl_get_object`, `wl_get_object_below`,
 `wl_set_object_color_option`, `wl_make_color`, `wl_set_object_visibility`,
 `wl_get_screen_width`, `wl_get_screen_height`, `wl_get_ui_scale`,
 `wl_get_camera_position`, `wl_get_camera_rotation`.
-Vector math (vector.lua): `wl_make_vector`, `wl_vector_add`,
-`wl_vector_subtract`, `wl_vector_multiply`, `wl_vector_dot`,
-`wl_vector_cross`, `wl_vector_length`, `wl_vector_normalize`,
-`wl_vector_distance`, `wl_vector_lerp`.
+No vector functions: `vector.lua` is pure Lua, so no `wl_make_vector` /
+`wl_vector_*` name appears anywhere in `src/` — after the 2026-12-10 refactor
+the only `wl_*` calls in the library are the object/UI ones above.
 
 Facts verified live: `wl_get_camera_rotation` returns `(roll, pitch, yaw)` in
 `(x, y, z)`; alignment integers 0/1/2/3 = Left/Center/Right/Fill; boxes clip
 children; the game spawns ~3 new props per executed chunk.
 From documentation only (not verified live yet): `wl_get_object_below`,
-`wl_is_object_valid`, direct game-function calls, the `wl_vector_*` backend.
+`wl_is_object_valid`, direct game-function calls, and the `WF.portal.*` surface
+as it stands after the 2026-12-10 refactor (no live run since the rename).
 
 ## 7. Testing infrastructure
 
@@ -306,12 +321,14 @@ From documentation only (not verified live yet): `wl_get_object_below`,
   - `fake_engine()` — installs `wl_*` globals into `_G` emulating objects,
     parents, `wl_get_object_below`, deletion cascade, spawn quota, options
     (float/int/string/bool/color), visibility, screen 1920×1080, UI scale 1.
-    Tests use it for the adapter: parents, options, read-back, surplus
+    Tests run `portal` against it: parents, options, read-back, surplus
     deletion, no writes on invalid results, spawn quota, layer recreation,
     two portals with one prefix, chain resized on point add/remove, render
     size at creation.
-  - `install_vector_mocks(round)` — game vector functions from the pure-Lua
-    implementation; `round` can be float32 rounding.
+  - `float32_engine()` — wraps the wl_* functions that carry numbers
+    (`wl_get_object_position`, `wl_get_camera_position` / `wl_get_camera_rotation`,
+    `wl_get_ui_scale`, and `wl_set/get_object_float_option`) so every engine
+    value in and out round-trips through float32, like the real game.
 - `tests/test_all.lua` checks: projection vs the pinhole formula, edge
   intersections, vertex counts 3–8, near plane (points 1e-9 from it), far
   plane, orthographic, bow-tie input, camera-corner scenes vs ray casting,
@@ -320,9 +337,10 @@ From documentation only (not verified live yet): `wl_get_object_below`,
   the polygon; pixel sampling: 0 missing, 0 extra pixels), transform
   round trips in all 4 modes, UMG order and pivot, relative chain exact
   (≤ 1e-6 px), absolute-as-local shown wrong, content layer back to identity,
-  UI scale/pivot/base variants, the adapter on the fake engine.
+  UI scale/pivot/base variants, `portal` on the fake engine, and the named
+  scenes through `portal.update` with float32 engine inputs.
 - `tests/sandbox_check.lua` runs `dist/game_bundle.lua` with the sandbox's
-  missing functions removed, then all named scenes, apply to the fake engine,
+  missing functions removed, then all named scenes, `WF.portal.apply` on the fake engine,
   and the restore check (parent scale 2 → image scale 0.500).
 - `tools/make_examples.lua` — writes `examples/<case>.svg` (viewport,
   polygon, frame parallelograms, recomputed intersection) and
@@ -350,7 +368,8 @@ end
 `tools/build_bundle.lua` (run from the project root) concatenates the modules
 in dependency order into `dist/game_bundle.lua`, wraps each in
 `__mods[name] = function() … end`, installs a local `require`, and exposes
-`WF = { vector = …, matrix = …, …, main = …, unreal_adapter = … }`.
+`WF = { vector = …, matrix = …, …, portal = …, main = … }` (`WF.portal.update`
+is the in-game loop; there is no `unreal_adapter` any more).
 No `require`, `load` or `io` is executed in the game; the build tool uses `io`
 on the build machine only. Rebuild after any source change and re-execute the
 bundle in the game once.
@@ -364,8 +383,11 @@ bundle in the game once.
   half-plane inside is `nx·x + ny·y + c ≥ 0`.
 - Never write absolute transforms into a child box; only the relative
   `G_k`, recomposed from the decoded options.
-- Hot loops (clipping, frame solving) use plain arithmetic, not the game
-  vector backend.
+- Hot loops (clipping, frame solving) use plain arithmetic, not vector calls.
+- Only `portal.lua` may name a `wl_*` function: it is the single engine seam, and
+  the tests replace that one boundary with the fake engine. `main`, `vector` and
+  the geometry modules must stay free of any `wl_*` name — no load-time existence
+  checks, no rebinding of library functions to engine ones.
 - Tolerances are constants on the module table (`VERIFY_TOL`, `SNAP_EPS`,
   `CONTAIN_TOL`, …), not literals in code.
 - After source changes: `lua tools/build_bundle.lua && lua

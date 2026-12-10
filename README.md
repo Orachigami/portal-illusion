@@ -10,19 +10,20 @@ Implementation of `TASK.md`. The visible screen projection of a flat 3D portal
 nested, clipping UI Vertical Boxes. Each box shows one parallelogram. The
 deepest UI Render Target is visible only where all the boxes overlap.
 
-Status: tested live in the game by the user with camera FOV 90; it renders correctly.
+Status: the pre-refactor build renders correctly, tested live by the user with camera FOV 90; the
+2026-12-10 refactor (`WF.portal.update`, pure-Lua vectors) has not been run in the game again yet.
 
 ```
-src/vector.lua          2D/3D vectors (game wl_vector_* functions in the game, pure Lua elsewhere), atan2
+src/vector.lua          2D/3D vectors, pure Lua everywhere (the engine vector math is not used), atan2
 src/matrix.lua          4x4 matrices, 2D affine maps (mul, inverse, singular check)
 src/polygon_clip.lua    Sutherland-Hodgman: homogeneous (clip space) and 2D half-planes
 src/polygon.lua         normalize, convexity, half-planes, containment, border edges
 src/projection.lua      camera basis, perspective/orthographic, clipping, divide, pixels
 src/parallelogram.lua   polygon -> strips -> paired parallelograms
 src/frame_solver.lua    parallelograms -> relative transforms -> 7 UI options
-src/unreal_adapter.lua  the only module that calls wl_* functions
-src/main.lua            solve / reconstruct / apply / run_in_game
-tests/test_all.lua      automated tests (projection, geometry, transforms, adapter)
+src/portal.lua          the only module that calls wl_* functions: chain + the per-frame loop (portal.update)
+src/main.lua            geometry only: solve / reconstruct / restore_image / validate_result / plane_state
+tests/test_all.lua      automated tests (projection, geometry, transforms, portal chain on a fake engine)
 tests/cases.lua         deterministic random scenes, named scenes, fake engine
 tests/sandbox_check.lua runs the bundle with the game sandbox's missing functions removed
 tools/build_bundle.lua  -> dist/game_bundle.lua (single chunk, no require needed)
@@ -43,14 +44,14 @@ SEEDS=5000 lua tests/test_all.lua
 lua tools/build_bundle.lua && lua tests/sandbox_check.lua && lua tools/make_examples.lua
 ```
 
-**Vector math in the game.** `vector.lua` uses the engine functions when they exist:
-`v2/v3 → wl_make_vector` (z = 0 for 2D), `add → wl_vector_add`, `sub → wl_vector_subtract`,
-`scale → wl_vector_multiply`, `dot → wl_vector_dot`, `cross → wl_vector_cross` (2D: its `z`),
-`len → wl_vector_length`, `norm → wl_vector_normalize` (zero vectors still return nil), `dist → wl_vector_distance`,
-`lerp → wl_vector_lerp`. Outside the game the pure-Lua versions are used; they are kept as `vector.lua_impl` and
-serve as the mocks in the tests. `WF.vector.use_game_functions(false)` switches back to pure Lua.
-Even if the engine computed in single precision, every test scene still solves: the self-check error stays below 1e-4 px.
-The hot loops (clipping, frame solving) use plain arithmetic and do not depend on this.
+**Vector math.** `vector.lua` is pure Lua — one implementation in the game and in the
+tests. There is no load-time check for the `wl_vector_*` globals and no rebinding; the
+game shares one Lua context, so the pure functions run there as they do offline. The
+engine's single precision can only enter through the values it hands us (object
+positions, camera position and rotation, UI scale, and the float options it stores);
+the tests round exactly those inputs to float32, and every named scene still solves
+(worst self-check 2.8e-5 px, worst error after the engine round trip 6.3e-5 px).
+The hot loops (clipping, frame solving) use plain arithmetic in any case.
 
 `luajit` also works. The code uses only the subset shared by Lua 5.1, LuaJIT and 5.3.
 It avoids everything the game sandbox lacks: `require` (the bundle supplies its own),
@@ -115,7 +116,7 @@ It avoids everything the game sandbox lacks: `require` (the bundle supplies its 
 
 Camera orientation: either `rotation = {pitch, yaw, roll}` in degrees, or `forward` (+ optional `up`).
 `wl_get_camera_rotation()` returns `(roll, pitch, yaw)` in `(x, y, z)`; this was verified live,
-and the adapter converts it.
+and `portal.read_camera` converts it.
 
 **One frame (FWidgetTransform order):** Scale → Shear → Rotation → Translation, about the render pivot `p`
 (default: the center):
@@ -155,7 +156,7 @@ Possible codes:
 - `singular_matrix`, `mirrored_matrix`, `invalid_matrix`, `invalid_scale`, `invalid_shear`
 - `solver_mismatch`, `verification_failed`
 
-`main.apply` validates every value before the first write. The adapter writes each option, reads it
+`portal.apply` validates every value before the first write. The chain writes each option, reads it
 back, and stops on the first mismatch.
 
 ## In the game
@@ -163,7 +164,7 @@ back, and stops on the first mismatch.
 1. Run `dist/game_bundle.lua` once (for example as the Code of a Lua prop). It defines the global `WF`.
 2. Run (every frame):
    ```lua
-   local r = WF.main.run_in_game{
+   local r = WF.portal.update{
      layer      = "Portal UI Layer",  -- this portal's UI layer (default "Portal UI Layer")
      prefix     = "PRJ_",
      -- points: point_001, point_002, ... are found automatically (3 or more);
@@ -184,11 +185,11 @@ back, and stops on the first mismatch.
      The same `prefix` can then be reused, because names are only looked up inside each layer.
    - **Render target size:** a newly spawned `UIRenderTarget` gets `RenderWidth`/`RenderHeight` = screen size at once.
      After that they are written only when the value changes.
-   - `WF.unreal_adapter.remove_chain("PRJ_", { layer = "Portal UI Layer", remove_layer = false })` cleans up.
+   - `WF.portal.remove_chain("PRJ_", { layer = "Portal UI Layer", remove_layer = false })` cleans up.
    - Game functions are called directly (`wl_get_object(name)`, …): the game's Lua context is shared by every
      script, so no `api` table is needed. An error raised by a game function (or a missing one) is caught by
-     `run_in_game` and returned as `engine_error` with the original message.
-   - **Visibility:** if all points are behind the camera, `run_in_game` returns `not_visible` and hides the chain
+     `portal.update` and returned as `engine_error` with the original message.
+   - **Visibility:** if all points are behind the camera, `portal.update` returns `not_visible` and hides the chain
      (`wl_set_object_visibility(PRJ_1, false, true)`, `result.hidden = true`). The next successful apply shows it again.
 3. **Spawn quota:** the game spawns only about 3 new props per executed chunk. If the result is
    `spawn_quota`, run the same call again; existing objects are reused. A first run with many points (or after the
@@ -216,11 +217,11 @@ target = image rect → image_rect on screen (default: the full viewport)
     hundreds of pixels.
 
 Usage:
-- `main.solve` / `run_in_game`: done automatically. The result is in `result.image.params` and is
+- `main.solve` / `portal.update`: done automatically. The result is in `result.image.params` and is
   written to `PRJ_IMG`.
 - Existing or hand-built hierarchy, in the game:
   ```lua
-  WF.unreal_adapter.restore_image{ boxes = { "Box A", "Box B" }, image = "Picture",
+  WF.portal.restore_image{ boxes = { "Box A", "Box B" }, image = "Picture",
     image_options = { string = { Image = "..." } } }   -- or { prefix = "PRJ_" }
   ```
   This reads the boxes' options, computes the inverse, then writes and checks the image's 7 options.
@@ -233,12 +234,14 @@ Usage:
 
 ## What is verified
 
-- **Live:** the user tested the current version in the game with camera FOV 90; the cut and the restored
-  render target are correct.
+- **Live:** the user tested the pre-refactor build in the game with camera FOV 90; the cut and the
+  restored render target are correct. The 2026-12-10 refactor (`WF.portal.update`, pure-Lua vectors,
+  `WF.portal.*`) has not been executed in the game again yet.
 - **Offline**, LuaJIT 2.1 (see `docs/test_results.txt`):
-  - 7,323 checks pass by default.
-  - The game vector backend is tested with mocks: the results are identical to pure Lua. With float32-rounded mocks,
-    all 9 named scenes and 2,000 random scenes give the same outcome (worst self-check 5.5e-5 px).
+  - 7,343 checks pass by default.
+  - Engine inputs are rounded to float32 (object positions, camera, UI scale, stored float options);
+    all 9 named scenes still solve through `portal.update` (worst self-check 2.8e-5 px, worst error after
+    the engine round trip 6.3e-5 px). The vector-backend mock is gone with the backend it tested.
   - Projection: matches the pinhole formula, finite and in-viewport on random scenes, exact edge intersections,
     vertex counts 3/4/5/6/7/8, near plane (including points 1e-9 from it), far plane, orthographic, bow-tie input.
   - Camera 0.5–30 cm from the portal plane next to a corner, with 3 points behind it: the cut matches ray casting
@@ -250,10 +253,11 @@ Usage:
     Pixel sampling found 0 missing and 0 extra pixels.
   - Transforms: compose/decompose round trip in all 4 modes, UMG order and pivot, relative chain exact
     (≤ 1e-6 px), absolute-as-local shown to be wrong, content layer back to identity, UI scale / pivot / base variants.
-  - Adapter on a fake engine: parents, options, read-back, surplus deletion, no writes for invalid results,
+  - `portal` on a fake engine: parents, options, read-back, surplus deletion, no writes for invalid results,
     spawn quota, layer re-created after deletion (with and without child deletion), two portals with the same
     prefix, chain resized when points are added or removed, render size set when the render target is created.
   - The bundle runs with the sandbox's missing functions removed (`tests/sandbox_check.lua`).
-- **Not verified live yet:** direct game-function calls and the wl_vector_* backend (2026-12-05), and the changes of 2026-12-04 (near plane 0.01, N points, own UI layer, render size at
-  creation). They only use game functions that are already in use, plus `wl_get_object_below` and
-  `wl_is_object_valid` from the documentation.
+- **Not verified live yet:** the 2026-12-10 refactor (`WF.portal.update` / `WF.portal.apply`, pure-Lua
+  vectors, no `wl_vector_*` calls any more), the direct game-function calls, and the changes of 2026-12-04
+  (near plane 0.01, N points, own UI layer, render size at creation). They only use game functions that are
+  already in use, plus `wl_get_object_below` and `wl_is_object_valid` from the documentation.

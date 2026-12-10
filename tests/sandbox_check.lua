@@ -37,7 +37,7 @@ end
 
 local r = WF.main.solve({ points = list[2].points, camera = list[2].camera, projection = list[2].projection,
                           viewport = { width = 1920, height = 1080 } })
-local ok, chain = WF.main.apply(r, WF.unreal_adapter, { prefix = "SB_" })
+local ok, chain = WF.portal.apply(r, { prefix = "SB_" })
 print_("apply to fake engine: " .. tostring(ok) .. ", boxes " .. r.frame_count .. ", image parent ok " ..
   tostring(fake.objects["SB_IMG"] and fake.objects["SB_IMG"].parent == fake.objects["SB_" .. r.frame_count]))
 local rr = WF.main.restore_image({ { XScale = 2, YScale = 2 } }, { width = 1920, height = 1080 })

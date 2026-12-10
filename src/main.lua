@@ -1,9 +1,16 @@
--- main.lua : the full algorithm.
+-- main.lua : the geometry of the portal, with no knowledge of the game.
 --
 --   main.solve(input)            pure geometry, returns frame parameters (never touches the UI)
 --   main.reconstruct(result)     intersection of the solved frames (engine emulation)
---   main.apply(result, adapter)  writes a validated result to the UI through unreal_adapter
---   main.run_in_game(opts)       reads camera + points from the game, solves, applies
+--   main.restore_image(parent_params, opts)
+--                            the inverse of an existing chain of box options
+--   main.validate_result(result) finiteness check of everything that would be written
+--   main.plane_state(points, cam_pos, prev_pos)
+--                            camera position vs the portal plane (pure geometry)
+--
+-- The game loop is not here: src/portal.lua reads the camera and the points,
+-- calls main.solve and writes the UI (portal.update / portal.apply).
+-- No wl_* function name appears in this file, and it never requires portal.
 
 local vector = require("vector")
 local matrix = require("matrix")
@@ -189,122 +196,6 @@ function main.validate_result(result)
     if not ok then return false, m end
   end
   return check(result.image.params, "image")
-end
-
--- Writes the result through the adapter. Nothing is written if validation fails.
--- Params: result = main.solve result; adapter = unreal_adapter; opts = apply options
---   (layer, prefix, color, image_options, verify).
--- Returns true, chain  |  false, { code, message }.
-function main.apply(result, adapter, opts)
-  local ok, m = main.validate_result(result)
-  if not ok then return false, { code = "invalid_result", message = m } end
-  return adapter.apply_chain(result, opts)
-end
-
--- Point objects for run_in_game: explicit names, or point_001, point_002, ...
--- for as long as they exist (so 3, 5, 6 ... points work without listing them).
-local function discover_points(adapter, opts)
-  if opts.point_names then return opts.point_names end
-  local prefix = opts.point_prefix or "point_"
-  local names = {}
-  for k = 1, projection.MAX_POINTS do
-    local name = prefix .. string.format("%03d", k)
-    if not adapter.find_point(name, opts) then break end
-    names[k] = name
-  end
-  return names
-end
-
--- In-game convenience.
--- opts = {
---   layer        = "Portal UI Layer",  UI layer of THIS portal; found or spawned (UILayer)
---   prefix       = "PRJ_",             box / render target names, searched only below the layer
---   point_names  = {...}               or automatic point_001, point_002, ... (N >= 3)
---   point_prefix = "point_",           for the automatic search
---   points_parent = "My Portal",       optional: search the points only below this object
---   projection   = { type = "perspective", fov_deg = 90, near = 0.01 },
---   options      = {...}, color, image_options, verify,
---   keep_visible_behind = false,       true: do not hide the portal when all points are
---                                      behind the view (it keeps its last written shape)
---   prev_camera = {x,y,z},             camera position of an earlier frame, kept by the caller
---                                      (nil on the first frame); enables on_plane_cross
---   on_plane_cross = function(info),   called when the camera crossed the portal plane
---                                      between prev_camera and now (see main.plane_state);
---                                      called before projection, so it also works in
---                                      frames where the portal is a degenerate sliver
---   on_behind = function(result),      called on every run in which all points are behind
---                                      the view (also when keep_visible_behind is true)
---   on_fullscreen = function(result),  called on every run in which the portal image
---                                      covers the whole screen, after it was written
--- }
--- Returns the main.solve result with added point_names (and plane fields),
---   plus hidden/behind when the chain was hidden; on error the failing result
---   with point_names kept. A game-function error is returned as code
---   "engine_error" with the original message (run_in_game protects the caller).
-function main.run_in_game(opts)
-  -- game functions raise Lua errors (for example a missing object option);
-  -- they come back as code "engine_error" instead of stopping the caller
-  local ok, r = pcall(main.run_in_game_unprotected, opts)
-  if ok then return r end
-  return fail("engine", { code = "engine_error", message = tostring(r) })
-end
-
-function main.run_in_game_unprotected(opts)
-  local adapter = require("unreal_adapter")
-  opts = opts or {}
-  local names = discover_points(adapter, opts)
-  if #names < 3 then
-    return fail("input", { code = "invalid_points",
-      message = "at least 3 point objects are required, found " .. #names ..
-        " (" .. (opts.point_prefix or "point_") .. "001 ...)" })
-  end
-  local points, pe = adapter.read_points(names, opts)
-  if not points then return fail("input", pe) end
-  local viewport = adapter.read_viewport()
-  -- copy: the caller's options table is reused between runs, so values derived
-  -- from the current resolution must not be stored in it
-  local options = {}
-  for k, v in pairs(opts.options or {}) do options[k] = v end
-  options.model = adapter.ui_model(options.model, viewport)
-  local camera = adapter.read_camera()
-  local plane = main.plane_state(points, camera and camera.position, opts.prev_camera)
-  if plane and plane.crossed and opts.on_plane_cross then
-    opts.on_plane_cross(plane)
-  end
-  local input = {
-    points = points,
-    camera = camera,
-    projection = opts.projection or { type = "perspective", fov_deg = 90, near = projection.DEFAULT_NEAR },
-    viewport = viewport,
-    options = options,
-  }
-  local result = main.solve(input)
-  result.point_names = names
-  if plane then
-    result.plane_distance = plane.distance
-    result.camera_on_plane = plane.on_plane
-    result.crossed_plane = plane.crossed
-  end
-  if result.status ~= "ok" then
-    -- all points behind the view: hide the chain instead of leaving a stale picture
-    if result.code == "not_visible" and result.behind_camera == #points then
-      result.behind = true
-      if not opts.keep_visible_behind then
-        result.hidden = adapter.set_chain_visible(opts.prefix or "PRJ_", false, opts)
-      end
-      if opts.on_behind then opts.on_behind(result) end
-    end
-    return result
-  end
-  local ok, ae = main.apply(result, adapter, opts)
-  if not ok then
-    local f = fail("apply", ae)
-    f.point_names = names
-    if plane then f.plane_distance, f.camera_on_plane, f.crossed_plane = plane.distance, plane.on_plane, plane.crossed end
-    return f
-  end
-  if result.fills_screen and opts.on_fullscreen then opts.on_fullscreen(result) end
-  return result
 end
 
 return main
