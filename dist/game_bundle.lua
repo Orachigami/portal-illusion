@@ -1659,8 +1659,11 @@ function portal.get_layer(opts, create)
 end
 
 -- cache[layer_name .. "|" .. prefix] = { layer, boxes = {...}, image, pool, used, render_w, render_h }
+-- The crossing state (portal.cross_state, defined further down) is keyed the same way,
+-- and clearing the cache clears it with it: the next frame re-anchors and cannot fire
+-- a crossing.
 portal.cache = {}
-function portal.clear_cache() portal.cache = {} end
+function portal.clear_cache() portal.cache = {}; portal.cross_state = {} end
 
 function portal.read_viewport()
   local w = wl_get_screen_width()
@@ -2037,6 +2040,7 @@ function portal.remove_chain(prefix, opts)
   local layer, lname = portal.get_layer(opts, false)
   if not layer then return 0 end
   portal.cache[lname .. "|" .. prefix] = nil
+  portal.cross_state[lname .. "|" .. prefix] = nil
   local img = portal.find_below(prefix .. "IMG", layer)
   if img then wl_editor_delete_object(img); removed = removed + 1 end
   local found = {}
@@ -2074,6 +2078,118 @@ local function discover_points(opts)
   return names
 end
 
+-- ------------------------------------------------------------- crossing state
+-- portal.cache describes the PROPS. The crossing state is kept apart, under the same
+-- key (layer_name .. "|" .. prefix), because a chain can be rebuilt from the game while
+-- the state must never be invented from it: a portal whose state is gone re-anchors on
+-- the next frame and cannot fire a crossing there (PLAN_CROSSING.md section G, "a brand new
+-- portal must not fire on frame 1").
+portal.cross_state = {}
+function portal.cross_key(opts)
+  local lname = (opts and opts.layer) or portal.config.layer_name
+  return lname .. "|" .. (opts and opts.prefix or "PRJ_")
+end
+-- The caller owns the teleport (which world the player is in is game policy, not
+-- geometry), so this is what it needs to keep its own side state straight after moving
+-- the player or the portal.
+function portal.reset_plane(prefix, opts)
+  local lname = (opts and opts.layer) or portal.config.layer_name
+  portal.cross_state[lname .. "|" .. (prefix or "PRJ_")] = nil
+end
+
+local CROSS_MODES = { ["aperture+cover"] = true, ["aperture"] = true, ["plane"] = true }
+
+-- One frame's crossing decision: the pure geometry of main.cross_test, then the state
+-- portal keeps and the suppression rules, so one pass cannot fire twice.
+-- opts fields (documented at portal.update):
+--   cross_mode      "aperture+cover" (default) | "aperture" | "plane"
+--   cover_back      main.COVER_BACK override for the coverage sample
+--   max_step        cm; a step above it is a teleport, and a segment that spans a teleport
+--                   must not be read as a walking crossing (PLAN_CROSSING.md section J). Default
+--                   4 * portal_size, false disables the rule.
+--   cross_cooldown  frames after a fired crossing in which no crossing may fire (default 1)
+--   cross_window /
+--   cross_limit     the storm bound: more than cross_limit accepted crossings inside
+--                   cross_window frames means the trigger is running away - it stops
+--                   firing and the result says cross_storm (default 5 inside 90 frames)
+--   portal_moved    the frame where the point props were moved (G-1): the stored camera
+--                   position would be measured against a plane that has moved, so it is
+--                   dropped, the crossing is suppressed, and the state re-anchors here
+-- Returns cross, fired, suppressed, storm. cross is the main.cross_test table plus
+-- cross_mode and cross_candidate.
+local function decide_cross(opts, points, camera, st, viewport, projection_opts)
+  st.frames = st.frames + 1
+  if not (camera and camera.position) then
+    st.prev_camera = nil        -- a lost camera must not become a giant step
+    return nil
+  end
+  local mode = opts.cross_mode or "aperture+cover"
+  if not CROSS_MODES[mode] then mode = "aperture+cover" end
+  -- the caller's prev_camera wins: that is how it re-anchors after a teleport
+  local prev = opts.prev_camera or st.prev_camera
+  if opts.portal_moved then
+    -- the plane moved: neither the stored camera position nor the stored side means
+    -- anything any more, so both are dropped and re-anchored from this frame
+    prev, st.last_sign = nil, 0
+  end
+  local x = main.cross_test(points, camera, prev, projection_opts, viewport,
+    { cover_back = opts.cover_back })
+  if not x then return nil end
+  x.cross_mode = mode
+  local side = 0
+  if not x.on_plane then side = (x.distance > 0) and 1 or -1 end
+  -- the last DEFINITE side, not this frame's raw sign: a camera that stalls inside the
+  -- dead zone and then pushes through never shows opposite signs in one frame pair
+  local side_changed = st.last_sign ~= 0 and side ~= 0 and side ~= st.last_sign
+  local crossed = x.crossed or side_changed
+  x.cross_candidate = crossed
+  -- The mode picks which geometry counts. cross_test's own `verdict` is not used here:
+  -- it contains the frame-pair sign test, while the loop replaces that with the state's
+  -- definite-side test, so the parts are combined again below.
+  local covered = x.coverage and x.coverage.covers_viewport
+  local candidate = crossed
+  if mode == "aperture" then
+    candidate = candidate and x.inside
+  elseif mode == "aperture+cover" then
+    candidate = candidate and x.inside and covered
+  end
+  local suppressed
+  if opts.portal_moved then
+    suppressed = "portal_moved"
+  elseif st.cooldown > 0 then
+    suppressed = "cooldown"
+  else
+    local limit = opts.max_step
+    if limit == nil then limit = 4 * (x.portal_size or 0) end
+    if limit and limit ~= false and x.step and x.step > limit then
+      suppressed = "step_span"
+    end
+  end
+  local storm = false
+  local fired_now = (candidate and not suppressed) and true or false
+  if fired_now then
+    local kept, window = {}, (opts.cross_window or 90)
+    for i = 1, #(st.cross_frames or {}) do
+      if st.frames - st.cross_frames[i] < window then kept[#kept + 1] = st.cross_frames[i] end
+    end
+    if #kept >= (opts.cross_limit or 5) then
+      storm, suppressed = true, "storm"
+      fired_now = false
+    else
+      st.cooldown = (opts.cross_cooldown or 1)
+      kept[#kept + 1] = st.frames
+    end
+    st.cross_frames = kept
+  end
+  -- re-anchor for the next frame
+  st.prev_camera = { x = camera.position.x, y = camera.position.y, z = camera.position.z }
+  if side ~= 0 then st.last_sign = side end
+  -- the cooldown counts frames AFTER the fire, so it is consumed only on a frame that
+  -- did not fire: cross_cooldown = 1 holds the next frame, 0 holds none.
+  if not fired_now and st.cooldown > 0 then st.cooldown = st.cooldown - 1 end
+  return x, fired_now, suppressed, storm
+end
+
 -- One frame of the portal, unprotected (see portal.update for the options).
 local function update_unprotected(opts)
   opts = opts or {}
@@ -2092,23 +2208,54 @@ local function update_unprotected(opts)
   for k, v in pairs(opts.options or {}) do options[k] = v end
   options.model = portal.ui_model(options.model, viewport)
   local camera = portal.read_camera()
-  local plane = main.plane_state(points, camera and camera.position, opts.prev_camera)
-  if plane and plane.crossed and opts.on_plane_cross then
-    opts.on_plane_cross(plane)
+  local projection_opts = opts.projection or
+    { type = "perspective", fov_deg = 90, near = projection.DEFAULT_NEAR }
+  -- The crossing runs BEFORE main.solve on purpose: the crossing frame is usually the
+  -- edge-on sliver, where the solve refuses to build a chain (PLAN_CROSSING.md section B).
+  local key = portal.cross_key(opts)
+  local st = portal.cross_state[key]
+  if not st then
+    st = { frames = 0, last_sign = 0, cooldown = 0, cross_frames = {}, last_fullscreen = false }
+    portal.cross_state[key] = st
+  end
+  local function fullscreen_edges(res)
+    -- ENTER and EXIT, not "covering": on_fullscreen fires once when the image starts to
+    -- cover the screen and on_fullscreen_exit once when it stops (PLAN_CROSSING.md section D-7).
+    local now = res.fills_screen == true
+    local enter = now and st.last_fullscreen ~= true
+    local leave = (not now) and st.last_fullscreen == true
+    st.last_fullscreen = now
+    res.fullscreen_enter, res.fullscreen_exit = enter, leave
+    if enter and opts.on_fullscreen then opts.on_fullscreen(res) end
+    if leave and opts.on_fullscreen_exit then opts.on_fullscreen_exit(res) end
+  end
+  local cross, fired, suppressed, storm =
+    decide_cross(opts, points, camera, st, viewport, projection_opts)
+  if cross then
+    -- on_plane_cross keeps its old meaning: the RAW plane test, no aperture test, no state.
+    -- on_cross is the accepted crossing: filtered by cross_mode and by the state.
+    if cross.crossed and opts.on_plane_cross then opts.on_plane_cross(cross) end
+    if fired and opts.on_cross then opts.on_cross(cross) end
   end
   local input = {
     points = points,
     camera = camera,
-    projection = opts.projection or { type = "perspective", fov_deg = 90, near = projection.DEFAULT_NEAR },
+    projection = projection_opts,
     viewport = viewport,
     options = options,
   }
   local result = main.solve(input)
   result.point_names = names
-  if plane then
-    result.plane_distance = plane.distance
-    result.camera_on_plane = plane.on_plane
-    result.crossed_plane = plane.crossed
+  if cross then
+    result.plane_distance = cross.distance
+    result.camera_on_plane = cross.on_plane
+    result.crossed_plane = cross.crossed        -- the raw sign change, meaning unchanged
+    result.plane_step = cross.step
+    result.cross_candidate = cross.cross_candidate == true
+    result.cross_fired = fired == true          -- what on_cross saw, or would have seen
+    result.cross_mode = cross.cross_mode
+    if suppressed then result.cross_suppressed = suppressed end
+    if storm then result.cross_storm = true end
   end
   if result.status ~= "ok" then
     -- all points behind the view: hide the chain instead of leaving a stale picture
@@ -2119,16 +2266,25 @@ local function update_unprotected(opts)
       end
       if opts.on_behind then opts.on_behind(result) end
     end
+    -- No fullscreen edge here: an error frame carries no MEASURED coverage (the crossing
+    -- frame is usually one of them), so the state stays as it was.
     return result
   end
   local ok, ae = portal.apply(result, opts)
   if not ok then
     local f = fail("apply", ae)
     f.point_names = names
-    if plane then f.plane_distance, f.camera_on_plane, f.crossed_plane = plane.distance, plane.on_plane, plane.crossed end
+    if cross then
+      f.plane_distance, f.camera_on_plane, f.crossed_plane =
+        cross.distance, cross.on_plane, cross.crossed
+      f.plane_step, f.cross_candidate, f.cross_fired, f.cross_mode =
+        cross.step, cross.cross_candidate == true, fired == true, cross.cross_mode
+      if suppressed then f.cross_suppressed = suppressed end
+      if storm then f.cross_storm = true end
+    end
     return f
   end
-  if result.fills_screen and opts.on_fullscreen then opts.on_fullscreen(result) end
+  fullscreen_edges(result)
   return result
 end
 
@@ -2143,22 +2299,58 @@ end
 --   options      = {...}, color, image_options, verify,
 --   keep_visible_behind = false,       true: do not hide the portal when all points are
 --                                      behind the view (it keeps its last written shape)
---   prev_camera = {x,y,z},             camera position of an earlier frame, kept by the caller
---                                      (nil on the first frame); enables on_plane_cross
---   on_plane_cross = function(info),   called when the camera crossed the portal plane
---                                      between prev_camera and now (see main.plane_state);
---                                      called before projection, so it also works in
---                                      frames where the portal is a degenerate sliver
+--   prev_camera = {x,y,z},             camera position of an earlier frame, OVERRIDES the
+--                                      position portal remembers (that is how a caller
+--                                      re-anchors after a teleport); without it the stored
+--                                      one is used, so the loop is stateful now
+--   portal_moved = true,               the frame where YOU moved the point props: the
+--                                      crossing is suppressed and the state re-anchors from
+--                                      this camera (measuring an old camera against a plane
+--                                      that moved is meaningless - PLAN_CROSSING.md section G)
+--   max_step     = cm,                 a step above this is a teleport: no crossing for a
+--                                      segment that spans one (PLAN_CROSSING.md section J). Default
+--                                      4 * portal_size; false turns the rule off, the result
+--                                      still reports plane_step
+--   cross_mode   = "aperture+cover",   which geometry counts: "plane" is the sign change
+--                                      alone, "aperture" adds the hit point inside the
+--                                      polygon, the default adds the coverage test (see
+--                                      main.cross_test); "aperture+cover" is the DEFAULT and
+--                                      is STRICTER than before this option existed
+--   cover_back   = 0.25,               fraction of the portal size the coverage sample sits
+--                                      before the crossing point (main.COVER_BACK)
+--   cross_cooldown = 1,                frames after a fired crossing in which none may fire
+--   cross_window = 90, cross_limit = 5,
+--                                      the storm bound: more accepted crossings than cross_limit
+--                                      inside cross_window frames stops the firing and sets
+--                                      result.cross_storm
+--   on_plane_cross = function(info),   the RAW plane test (unchanged meaning): fires on a
+--                                      sign change between the two camera positions, before
+--                                      projection, so it also works in a degenerate sliver
+--                                      frame. info is the main.cross_test table.
+--   on_cross = function(cross),        the ACCEPTED crossing: on_plane_cross's geometry,
+--                                      filtered by cross_mode, by the state (the last definite
+--                                      side, cooldown, storm bound) and by max_step /
+--                                      portal_moved. cross carries hit, t, hit_margin, inside,
+--                                      coverage, front_to_back, verdict. The teleport itself,
+--                                      and which side the player is on, stay the caller's:
+--                                      portal.reset_plane(prefix) is what it needs for that.
 --   on_behind = function(result),      called on every run in which all points are behind
 --                                      the view (also when keep_visible_behind is true)
---   on_fullscreen = function(result),  called on every run in which the portal image
---                                      covers the whole screen, after it was written
+--   on_fullscreen = function(result),  ONCE when the image STARTS covering the whole screen
+--                                      (before it fired on every covering frame, which let
+--                                      one pass teleport repeatedly - PLAN_CROSSING.md section H-3)
+--   on_fullscreen_exit = function(result),
+--                                      ONCE when it stops covering the screen: the end of the
+--                                      illusion, the place to restore the real shape
 -- }
--- Returns the main.solve result with added point_names and pool_size (and plane
--- fields), plus hidden/behind when the chain was hidden; on error the failing
--- result with point_names kept. A game-function error is returned as code
--- "engine_error" with the original message, so a broken prop never stops the
--- caller's frame.
+-- Returns the main.solve result with added point_names and pool_size, plus the crossing
+-- fields (plane_distance, camera_on_plane, crossed_plane = the raw sign change, plane_step,
+-- cross_candidate (the geometry said yes before the state filtered it), cross_fired,
+-- cross_mode, cross_suppressed = why a candidate was filtered out, cross_storm)
+-- and the fullscreen edges (fullscreen_enter / fullscreen_exit); hidden/behind when the chain
+-- was hidden; on error the failing result with point_names kept. A game-function error is
+-- returned as code "engine_error" with the original message, so a broken prop never stops
+-- the caller's frame.
 function portal.update(opts)
   -- game functions raise Lua errors (for example a missing object option);
   -- they come back as code "engine_error" instead of stopping the caller
@@ -2183,7 +2375,7 @@ __mods['main'] = function()
 --                            camera position vs the portal plane (pure geometry)
 --   main.cross_test(points, camera, prev_pos, projection, viewport)
 --                            does the camera pass THROUGH the portal, not merely through
---                            its plane (see PLAN_CROSSING.md § B)
+--                            its plane (see PLAN_CROSSING.md section B)
 --
 -- The game loop is not here: src/portal.lua reads the camera and the points,
 -- calls main.solve and writes the UI (portal.update / portal.apply).
@@ -2224,10 +2416,13 @@ main.COVER_BACK = 0.25     -- fraction of the portal size the coverage sample si
 --   front_to_back  true when the camera started on the side the normal points to. Which side
 --                  is "front" is the caller's convention: the normal follows the point order.
 --   normal         the unit plane normal, as projection.validate_points gives it
+--   portal_size    the largest distance between two points, cm (the caller's step limit
+--                  and portal.cross state are derived from it)
 -- Params: points = portal points, cam_pos = current camera position,
 --         prev_pos = camera position of the previous frame (nil on the first).
 -- Returns { distance, eps, on_plane, crossed, prev_distance?, step, hit, t, normal,
---          front_to_back }; returns nil if the points or the camera cannot give a plane.
+--          front_to_back, portal_size }; returns nil if the points or the camera cannot
+--          give a plane.
 local function plane_core(points, cp, pp)
   local ordered, info = projection.validate_points(points)
   if not ordered then return nil end
@@ -2237,7 +2432,7 @@ local function plane_core(points, cp, pp)
   if coord * main.FLOAT_EPS > eps then eps = coord * main.FLOAT_EPS end
   local d = vector.dot3(vector.sub3(cp, c), n)
   local st = { distance = d, eps = eps, on_plane = math.abs(d) < eps, crossed = false,
-               normal = n }
+               normal = n, portal_size = size }
   if not pp then return st, ordered, info end
   local dp = vector.dot3(vector.sub3(pp, c), n)
   st.prev_distance = dp

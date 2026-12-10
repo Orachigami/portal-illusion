@@ -284,28 +284,37 @@ Engine errors are Lua errors; `portal.update` catches them as `engine_error`.
   `set_chain_visible(prefix, visible, opts)`, `remove_chain(prefix, opts)` (deletes
   the whole pool, returns the number deleted), `restore_image(opts)` (hand-built chains;
   pool spares are read like any box and contribute the identity, so no special case),
-  `clear_cache()`.
+  `clear_cache()` (also drops the per-portal crossing state), `reset_plane(prefix, opts)`.
 - Loop: `portal.apply(result, opts)` — `main.validate_result` first (nothing
   written when it fails: `invalid_result`), then `apply_chain`. `portal.update(opts)`
   is the per-frame entry point (`WF.portal.update{ layer = …, prefix = … }`):
   point discovery (`point_001, point_002, …` while they exist) → `read_points` →
-  `read_viewport` → `ui_model` → `read_camera` → `main.plane_state` (fires
-  `on_plane_cross`) → `main.solve` → `portal.apply` → visibility and the
-  `on_behind` / `on_fullscreen` callbacks, all inside one `pcall` so a `wl_*`
-  error comes back as `engine_error`. The loop body is a local function;
-  `portal.update` is the only public entry.
+  `read_viewport` → `ui_model` → `read_camera` → `decide_cross` (`main.cross_test` plus
+  the per-portal state, which is what fires `on_plane_cross` raw and `on_cross` accepted)
+  → `main.solve` → `portal.apply` → visibility, the `on_behind` / `on_fullscreen` /
+  `on_fullscreen_exit` edges, all inside one `pcall` so a `wl_*` error comes back as
+  `engine_error`. The loop body is a local function; `portal.update` is the only public
+  entry. `decide_cross` runs BEFORE the solve on purpose: the frame in which you cross the
+  plane is usually one the solver refuses (`not_visible`, `degenerate_polygon`), and the
+  crossing must still fire. `portal.cross_state` is keyed like `portal.cache`,
+  `layer .. "|" .. prefix`, and carries `frames`, `last_sign`, `cooldown`,
+  `cross_frames`, `prev_camera`, `last_fullscreen`.
 
 ### main.lua
 
 - `main.solve(input)` / `main.reconstruct(result)` / `main.restore_image(parent_params,
   opts)` / `main.validate_result(result)` / `main.plane_state(points, cam_pos, prev_pos)`
+  / `main.cross_test(points, camera, prev_position, projection_opts, viewport, opts)`
   — signatures, inputs and returns in the source comments and in `DOCUMENTATION.md`
   § 4–5. The game-facing entry points are `portal.apply` and `portal.update`: `main.apply`
   and `main.run_in_game` are gone, `main` has no `wl_*` knowledge, and it never
   requires `portal` (only `vector`, `matrix`, `polygon`, `polygon_clip`,
   `projection`, `parallelogram`, `frame_solver`).
 - Tolerances: `VERIFY_TOL = 1e-3` px (self-check), `FULLSCREEN_TOL = 1e-6`
-  relative area (`fills_screen`), `PLANE_EPS = 1e-3` relative (`plane_state`).
+  relative area (`fills_screen`), `PLANE_EPS = 1e-3` relative (`plane_state`),
+  `FLOAT_EPS = 1e-7` absolute (the single-precision floor of a camera coordinate near
+  1e5 cm: without it a still camera flaps sides every frame), `COVER_BACK = 0.25` of
+  the portal size (how far before the crossing point the coverage sample sits).
 
 ## 6. Game functions used
 

@@ -171,6 +171,8 @@ r.vertex_count    vertices of the clipped screen polygon (3..10)
 r.frame_count     boxes used
 r.fills_screen    true when the portal image covers the whole screen
 r.behind_camera   points behind the camera (all → the chain is hidden)
+r.crossed_plane   the camera changed side of the portal plane since the last frame
+r.cross_fired     portal.update accepted a crossing (the fields are § 5)
 r.verification    max_vertex_distance, areas (self-check, px / px²)
 ```
 
@@ -313,7 +315,22 @@ frame 1 (relative): XScale=0.075740 YScale=0.269299 RotationOffset=-135.000000
 
 The plane check answers "the camera changed side". The plane is **infinite**, so that
 alone also fires when you walk past the *side* of a portal. `WF.main.cross_test` adds
-the two tests that decide whether the camera passed through the **aperture**:
+the two tests that decide whether the camera passed through the **aperture**, and
+`WF.portal.update` calls it for you: the callback the loop gives you is `on_cross`.
+
+```lua
+local function frame()
+  return WF.portal.update{
+    layer = "Portal UI Layer", prefix = "PRJ_",
+    on_cross = function(cross)                      -- aperture + coverage, filtered by state
+      if cross.hit_margin > 30 then teleport_player() end   -- the PLAYER fits through
+    end,
+  }
+end
+```
+
+To decide it yourself — your own previous position, a portal the loop does not manage —
+call the geometry directly:
 
 ```lua
 local names = { "point_001", "point_002", "point_003", "point_004" }
@@ -357,9 +374,27 @@ x.coverage_error "not_visible" when that sample camera sees no aperture at all (
 `WF.main.plane_state(points, cam_pos, prev_pos)` returns the same fields up to
 `front_to_back` without the aperture tests.
 
-**Not wired into the loop yet:** `portal.update` still fires `on_plane_cross` from the
-plane test alone, and `on_fullscreen` on every covering frame. Call `cross_test` yourself
-as above, or wait for the loop to carry the strict predicate (PLAN_CROSSING.md, batch B).
+**What the loop does with it.** `portal.update` keeps its own state per portal (keyed
+`layer .. "|" .. prefix`, the same key the box cache uses) and fires `on_cross` for one
+accepted crossing per pass:
+
+- `cross_mode` picks the geometry: `"aperture+cover"` is the default, `"aperture"` drops
+  the coverage test, `"plane"` is the old sign-change trigger.
+- The stored **definite side** replaces this frame's sign pair: a camera that stalls inside
+  the dead zone and then pushes through fires, with `cross_candidate` true while
+  `crossed_plane` stays false. `x.verdict` is not what the loop tests, for this reason.
+- A candidate can be refused, and `cross_suppressed` says why: `"portal_moved"` (the frame
+  in which you moved the point props: the stored camera and side are dropped and re-anchored),
+  `"cooldown"` (`cross_cooldown` frames after a fire), `"step_span"` (the step exceeded
+  `max_step`, default 4 × portal size — a segment that spans a teleport is not a walk),
+  `"storm"` (more than `cross_limit` accepted crossings inside `cross_window` frames, which
+  also sets `cross_storm`).
+- `prev_camera` is now an OVERRIDE of what the loop remembers; `portal.reset_plane(prefix)`
+  drops the state, and the frame after it cannot fire — that is the price of re-anchoring.
+- `on_fullscreen` fires on the ENTER edge only and `on_fullscreen_exit` on the EXIT edge,
+  so one pass through a fullscreen portal cannot teleport you again on the next frame.
+- An error frame carries the crossing fields (`cross_fired` was decided before projection)
+  but no fullscreen edge: the crossing frame is usually one the solver cannot draw.
 
 What the exact test catches that "top and bottom of the portal are about the height of the
 screen" does not:
@@ -483,10 +518,18 @@ options = {
 | `image_options` | — | extra `float`/`integer`/`string`/`bool` option groups for the render target; `ReferenceCamera`/`URL` are never written |
 | `verify` | `true` | read back every written option |
 | `keep_visible_behind` | `false` | do not hide the chain when all points are behind |
-| `prev_camera` | — | camera position of the previous frame (enables `on_plane_cross`) |
-| `on_plane_cross` | — | called when the camera crossed the portal plane |
+| `prev_camera` | — | overrides the position portal.update remembers (see § 5) |
+| `portal_moved` | `false` | the frame in which you moved the point props: no crossing, the state re-anchors |
+| `cross_mode` | `"aperture+cover"` | `"aperture"` = hit point inside the aperture only, `"plane"` = the sign change alone |
+| `cover_back` | `0.25` | fraction of the portal size the coverage sample sits before the crossing point |
+| `max_step` | `4 × portal size` | a bigger step is a teleport: no crossing for it; `false` turns the rule off |
+| `cross_cooldown` | `1` | frames after a fired crossing in which none may fire |
+| `cross_window` / `cross_limit` | `90` / `5` | the storm bound: more than `cross_limit` accepted crossings inside `cross_window` frames stops the firing |
+| `on_plane_cross` | — | the raw sign change between the two camera positions, before projection |
+| `on_cross` | — | the accepted crossing, after the mode filter and the state |
 | `on_behind` | — | called every run with all points behind |
-| `on_fullscreen` | — | called every run with the portal covering the screen |
+| `on_fullscreen` | — | called ONCE when the image starts covering the screen (the ENTER edge) |
+| `on_fullscreen_exit` | — | called ONCE when it stops covering the screen (the EXIT edge) |
 
 ---
 

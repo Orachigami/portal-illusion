@@ -1,4 +1,4 @@
-# Portal crossing plan (design only - not executed)
+# Portal crossing plan (batch A: geometry, batch B: the loop - C and D still pending)
 
 Goal: a teleport fires only when the camera really passes through the portal
 aperture. Today's "cross on plane" trigger also fires when the camera crosses
@@ -97,6 +97,14 @@ Unified view of the user's two scenarios: **coverage is an arm condition, the st
 
 ## D. Decisions
 
+**Executed (batch B):** the state lives in `portal.cross_state`, keyed
+`layer .. "|" .. prefix` like the box cache; a local `decide_cross` in `portal.lua` turns
+the geometry into a verdict: mode filter, last definite side, and the suppressions
+`portal_moved` / `cooldown` / `step_span` / `storm` reported in `cross_suppressed`.
+`cross_candidate` is in the result so a caller can see a candidate the state refused.
+`main.cross_test`'s `verdict` is deliberately NOT the loop's test: it embeds the
+frame-pair sign change that the stored definite side replaces.
+
 - **D-1: where the code lives.** `main` keeps it all: extend `plane_state`
   with `hit`, `t`, `step`, `normal`, `front_to_back`, and add a pure
   `main.cross_test(points, camera, prev_position, projection_opts, viewport, opts)`
@@ -134,6 +142,13 @@ Unified view of the user's two scenarios: **coverage is an arm condition, the st
 
 ## G. Today the teleport does not move the portal - the day it does
 
+**Executed (batch B):** G-1 is the pair `opts.portal_moved = true` (suppress the crossing
+on the frame that moved the props, drop the stored camera position and side, re-anchor) and
+`portal.reset_plane(prefix, opts)` for a caller that re-anchors by hand; G-2 is the storm
+bound `cross_window` / `cross_limit` with `cross_storm` reported. G-3 holds: the geometry
+decides, the caller still owns the teleport and which side it is on. "Move beats spawn" is
+ordering discipline in the caller, not a portal rule.
+
 Fact: the in-game script moves only the player. After a teleport the camera sits on the
 far side of the SAME static plane at a definite distance, so the predicate cannot
 re-satisfy until the player walks back. No loop is possible today. Both planned changes
@@ -170,6 +185,13 @@ trigger.
   boxes are pooled rather than spawning per teleport.
 
 ## H. Fullscreen teleport: latch with a commit band, not a delay
+
+**Partly executed (batch B):** H-3's edge exists now - `on_fullscreen` fires ONCE on the
+frame the image STARTS covering the screen, `on_fullscreen_exit` ONCE when it stops, so one
+pass cannot teleport you twice, and the caller has the END of the illusion to restore the
+real shape. H-1 (coverage hysteresis: ENTER above 0.999, EXIT below 0.995 of the viewport
+area, so a jittery frame cannot flap the latch) and H-2 (COMMIT: write `IDENTITY_PARAMS`
+into every box of the pool at the ENTER edge) are batch C.
 
 Your tradeoff is real, and the leak you describe has a specific cause:
 
@@ -220,6 +242,15 @@ Your tradeoff is real, and the leak you describe has a specific cause:
 | 21 | two portals at nearly the same depth | ownership can flap per frame -> the two images alternate (flicker) | hysteresis on the depth gap; when ambiguous, refuse to teleport (`ambiguous_portal`) |
 
 ## J. Two portals on the same screen (the case you described)
+
+**Partly executed (batch B):** J-0, the likely cause of the original false trigger, is
+half done - the loop re-anchors `prev_camera` every frame (so the frame after a
+teleport is measured from the NEW position, not from the old one), and a step above
+`max_step` refuses the crossing outright (`cross_suppressed = "step_span"`, `plane_step`
+reported either way). J-1..J-4 - the `portal.update_all({portals = {…}})` pass that picks
+the nearest strictly-in-front winner, hides the losers, fires only the winner's callbacks,
+and holds the ownership band - are batch D. J-5, what the destination becomes, stays
+undecided by your own instruction.
 
 Scenario as stated: the fullscreen trigger fires, the teleport happens, and another
 portal is ALSO fullscreen at that moment, so the image shown comes from the wrong
@@ -301,6 +332,15 @@ crossing path is currently unverified offline, so every item below is new.
 has a documented current-behaviour test instead of a gate: a segment that spans a teleport
 still passes geometry and `step` is reported for the caller. Items 4, 7, 10 and 12-21
 need the later batches (they require state, callbacks or the arbitration pass).
+
+**Batch B status:** items 6 and 7 became loop tests - the dead-zone push-through fires
+from the stored definite side (with `crossed_plane` still false, which is the point), and
+"a portal moved between frames" is `portal_moved`, suppressed and re-anchored. Written
+beyond the list: cooldown (`cross_cooldown`), the storm bound (`cross_storm`), the step
+gate (`step_span` plus `plane_step` on every frame), one state entry per portal
+(`layer|prefix`), `reset_plane`, and the ENTER/EXIT fullscreen edges - 7 tests, 36 checks.
+What is left is the commit band (batch C) and the arbitration pass (batch D): nothing in
+section C's 20-21 rows is testable until `portal.update_all` exists.
 
 1. cross the plane 5 portal-widths outside the polygon -> no crossing fires.
 2. cross through the polygon, camera facing it, far away -> fires with

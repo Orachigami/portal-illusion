@@ -9,7 +9,7 @@
 --                            camera position vs the portal plane (pure geometry)
 --   main.cross_test(points, camera, prev_pos, projection, viewport)
 --                            does the camera pass THROUGH the portal, not merely through
---                            its plane (see PLAN_CROSSING.md § B)
+--                            its plane (see PLAN_CROSSING.md section B)
 --
 -- The game loop is not here: src/portal.lua reads the camera and the points,
 -- calls main.solve and writes the UI (portal.update / portal.apply).
@@ -50,10 +50,13 @@ main.COVER_BACK = 0.25     -- fraction of the portal size the coverage sample si
 --   front_to_back  true when the camera started on the side the normal points to. Which side
 --                  is "front" is the caller's convention: the normal follows the point order.
 --   normal         the unit plane normal, as projection.validate_points gives it
+--   portal_size    the largest distance between two points, cm (the caller's step limit
+--                  and portal.cross state are derived from it)
 -- Params: points = portal points, cam_pos = current camera position,
 --         prev_pos = camera position of the previous frame (nil on the first).
 -- Returns { distance, eps, on_plane, crossed, prev_distance?, step, hit, t, normal,
---          front_to_back }; returns nil if the points or the camera cannot give a plane.
+--          front_to_back, portal_size }; returns nil if the points or the camera cannot
+--          give a plane.
 local function plane_core(points, cp, pp)
   local ordered, info = projection.validate_points(points)
   if not ordered then return nil end
@@ -63,7 +66,7 @@ local function plane_core(points, cp, pp)
   if coord * main.FLOAT_EPS > eps then eps = coord * main.FLOAT_EPS end
   local d = vector.dot3(vector.sub3(cp, c), n)
   local st = { distance = d, eps = eps, on_plane = math.abs(d) < eps, crossed = false,
-               normal = n }
+               normal = n, portal_size = size }
   if not pp then return st, ordered, info end
   local dp = vector.dot3(vector.sub3(pp, c), n)
   st.prev_distance = dp

@@ -1250,7 +1250,7 @@ test("task 6: a new UIRenderTarget gets RenderWidth/RenderHeight = screen size a
 end)
 
 -- ------------------------------------------------------------ portal crossing geometry
--- main.plane_state fields + main.cross_test (PLAN_CROSSING.md § B). World convention:
+-- main.plane_state fields + main.cross_test (PLAN_CROSSING.md section B). World convention:
 -- yaw 0 looks along +x, z is up, distances are cm.
 
 local function portal_rect(cx, cy, cz, hy, hz)
@@ -1373,7 +1373,196 @@ test("crossing: a segment that spans a teleport still passes geometry (the calle
   local x = main.cross_test(pts, cam_x(510, 0), { x = -1500, y = 0, z = 0 }, PROJOPT, VP)
   near(x.step, 2010, 1e-9, "step is reported so a caller can reject the frame")
   check(x.crossed == true and x.inside == true and x.verdict == true,
-    "documented risk: geometry alone cannot see that the segment spans a teleport (PLAN_CROSSING.md § J)")
+    "documented risk: geometry alone cannot see that the segment spans a teleport (PLAN_CROSSING.md section J)")
+end)
+
+-- ------------------------------------------------------------ crossing state in the loop
+-- portal.update's own state: PLAN_CROSSING.md sections D-2, D-3, D-7 and G (batch B).
+
+local function cross_fake(pts, names)
+  local fake = cases.fake_engine()
+  local objs = {}
+  for k = 1, #pts do
+    local o = fake.new("Point", names and names[k] or string.format("point_%03d", k))
+    o.pos = pts[k]; objs[k] = o
+  end
+  fake.api.wl_get_object_position = function(o) return o.pos end
+  -- wl_get_camera_rotation gives (roll, pitch, yaw) in (x, y, z) -- verified live
+  local cam = { x = 0, y = 0, z = 0, roll = 0, pitch = 0, yaw = 0 }
+  fake.api.wl_get_camera_position = function() return { x = cam.x, y = cam.y, z = cam.z } end
+  fake.api.wl_get_camera_rotation = function() return { x = cam.roll, y = cam.pitch, z = cam.yaw } end
+  return fake, cam, objs
+end
+
+local function walker(fake, cam, defaults)
+  return function(x, y, yaw, per_call)
+    cam.x, cam.y, cam.yaw = x, y or 0, yaw or 0
+    local opts = { layer = "Portal UI Layer", prefix = "PRJ_" }
+    for src = 1, 2 do
+      local extra = src == 1 and defaults or per_call
+      if extra then for k, v in pairs(extra) do opts[k] = v end end
+    end
+    return portal.update(opts)
+  end
+end
+
+test("loop: on_cross fires for the aperture, not for the side of the portal", function()
+  portal.clear_cache()
+  local fake, cam = cross_fake(portal_rect(500, 0, 0, 200, 150))
+  local go, fired, plane = walker(fake, cam), 0, 0
+  local function count() return { on_cross = function() fired = fired + 1 end,
+    on_plane_cross = function() plane = plane + 1 end } end
+  local r1 = go(460, 0, 0, count())
+  check(r1.cross_fired == false and r1.cross_suppressed == nil, "frame 1 has no previous camera")
+  local r2 = go(540, 0, 0, count())
+  check(r2.crossed_plane == true and r2.cross_fired == true, "the pass through the aperture fires")
+  check(r2.cross_mode == "aperture+cover", "the strict predicate is the default")
+  near(r2.plane_step, 80, 1e-9, "step")
+  local r3 = go(560, 0, 0, count())
+  check(r3.cross_fired == false, "one pass does not fire again on the next frame")
+  -- the same camera now passes the SIDE of the portal: the plane test fires, the loop does not
+  local r4 = go(460, 220, 0, count())
+  local r5 = go(540, 220, 0, count())
+  check(r5.crossed_plane == true, "the raw plane test fires beside the aperture")
+  check(r5.cross_fired == false and r5.cross_suppressed == nil, "not a candidate: nothing suppressed")
+  check(r5.code == "not_visible", "a camera past the plane cannot draw it: crossing still decided")
+  check(fired == 1 and plane == 3, "one accepted crossing, three plane crossings (" ..
+    fired .. "/" .. plane .. ")")
+  cases.uninstall()
+end)
+
+test("loop: a camera that stalls in the dead zone and pushes through still fires", function()
+  portal.clear_cache()
+  local fake, cam = cross_fake(portal_rect(500, 0, 0, 200, 150))   -- eps 0.5 cm
+  local go, fired = walker(fake, cam), 0
+  local function cb() return { on_cross = function() fired = fired + 1 end } end
+  local r1 = go(480, 0, 0, cb())
+  check(r1.camera_on_plane == false, "a definite side is stored")
+  local r2 = go(499.7, 0, 0, cb())
+  check(r2.camera_on_plane == true and r2.crossed_plane == false, "the frame-pair sign test is blind")
+  local r3 = go(501.0, 0, 0, cb())
+  check(r3.crossed_plane == false, "and still sees no opposite pair")
+  check(r3.cross_candidate == true and r3.cross_fired == true and fired == 1,
+    "the stored DEFINITE side catches the push-through")
+  check(r3.cross_suppressed == nil, "not suppressed")
+  cases.uninstall()
+end)
+
+test("loop: on_fullscreen fires on ENTER only, on_fullscreen_exit on EXIT", function()
+  portal.clear_cache()
+  local fake, cam = cross_fake(portal_rect(500, 0, 0, 2000, 1500))
+  local go, enter, exit_edge = walker(fake, cam), 0, 0
+  local function cb() return { on_fullscreen = function() enter = enter + 1 end,
+    on_fullscreen_exit = function() exit_edge = exit_edge + 1 end } end
+  local r1 = go(400, 0, 0, cb())
+  check(r1.fills_screen == true and r1.fullscreen_enter == true, "the image starts covering the screen")
+  local r2 = go(400, 0, 0, cb())
+  check(r2.fullscreen_enter == false and r2.fullscreen_exit == false, "a second covering frame is an edge no more")
+  local r3 = go(-4000, 0, 0, cb())
+  check(r3.fills_screen == false and r3.fullscreen_exit == true, "the illusion ends at the EXIT edge")
+  check(enter == 1 and exit_edge == 1, "one ENTER, one EXIT (" .. enter .. "/" .. exit_edge .. ")")
+  cases.uninstall()
+end)
+
+test("loop: the reverse pass is held by the cooldown unless you ask for none", function()
+  portal.clear_cache()
+  local fake, cam = cross_fake(portal_rect(500, 0, 0, 20, 15))    -- 40x30 cm, limit 200 cm
+  local go, fired = walker(fake, cam), 0
+  local function cb() return { on_cross = function() fired = fired + 1 end } end
+  go(460, 0, 0, cb())
+  local r2 = go(540, 0, 0, cb())
+  check(r2.cross_fired == true, "forward pass fires")
+  local r3 = go(460, 0, 180, cb())
+  check(r3.crossed_plane == true and r3.cross_fired == false and r3.cross_suppressed == "cooldown",
+    "the reverse pass is inside the cooldown: the plane callback still saw it")
+  check(fired == 1, "one fire so far")
+  cases.uninstall()
+  portal.clear_cache()
+  fake, cam = cross_fake(portal_rect(500, 0, 0, 20, 15))
+  go = walker(fake, cam, { cross_cooldown = 0 })
+  go(460, 0, 0, cb())
+  local s2 = go(540, 0, 0, cb())
+  local s3 = go(460, 0, 180, cb())
+  check(s2.cross_fired == true and s3.cross_fired == true and fired == 3,
+    "cross_cooldown = 0 lets both directions through")
+  cases.uninstall()
+end)
+
+test("loop: a segment that spans a teleport is refused, a moved portal re-anchors", function()
+  portal.clear_cache()
+  local pts, fake, cam, objs = portal_rect(500, 0, 0, 20, 15)
+  fake, cam, objs = cross_fake(pts)
+  local go = walker(fake, cam)
+  go(460, 0, 0)
+  local r2 = go(1460, 0, 0)                      -- the player jumped 1000 cm
+  near(r2.plane_step, 1000, 1e-9, "step")
+  check(r2.crossed_plane == true, "the raw test fires across the jump")
+  check(r2.cross_fired == false and r2.cross_suppressed == "step_span",
+    "the loop refuses a segment that spans a teleport (PLAN_CROSSING.md section J)")
+  check(go(1540, 0, 0).cross_fired == false, "and no crossing is invented on the next frame either")
+  -- now the points move to a new plane, and the caller says so
+  for k = 1, #pts do
+    local p = portal_rect(1500, 0, 0, 20, 15)[k]
+    objs[k].pos = p
+  end
+  local r5 = go(1460, 0, 0, { portal_moved = true })
+  check(r5.cross_suppressed == "portal_moved" and r5.cross_fired == false,
+    "the moved frame cannot fire")
+  check(r5.plane_step == nil and r5.crossed_plane == false, "the stale camera position was dropped")
+  local r6 = go(1510, 0, 0)
+  check(r6.cross_fired == true, "the state re-anchored: the new plane is crossed normally")
+  cases.uninstall()
+end)
+
+test("loop: the storm bound stops the firing", function()
+  portal.clear_cache()
+  local fake, cam = cross_fake(portal_rect(500, 0, 0, 20, 15))
+  local go = walker(fake, cam, { cross_cooldown = 0, cross_limit = 3, cross_window = 90 })
+  local accepted, last = 0, nil
+  for k = 1, 5 do
+    local x, yaw = (k % 2 == 1) and 460 or 540, (k % 2 == 1) and 180 or 0
+    last = go(x, 0, yaw)
+    if last.cross_fired then accepted = accepted + 1 end
+  end
+  check(accepted == 3, "three crossings accepted before the bound (" .. accepted .. ")")
+  check(last.cross_storm == true and last.cross_fired == false and
+    last.cross_suppressed == "storm", "the bound stops the firing and says so")
+  cases.uninstall()
+end)
+
+test("loop: the crossing state is per portal, and reset_plane drops it", function()
+  portal.clear_cache()
+  local pa, pb = portal_rect(500, 0, 0, 200, 150), portal_rect(2000, 0, 0, 200, 150)
+  local names_a, names_b = {}, {}
+  local fake = cases.fake_engine()
+  local all = {}
+  for k = 1, 4 do
+    local oa = fake.new("Point", "a" .. k); oa.pos = pa[k]; all[#all + 1] = oa
+    local ob = fake.new("Point", "b" .. k); ob.pos = pb[k]; all[#all + 1] = ob
+    names_a[k], names_b[k] = "a" .. k, "b" .. k
+  end
+  fake.api.wl_get_object_position = function(o) return o.pos end
+  local cam = { x = 0, y = 0, z = 0, roll = 0, pitch = 0, yaw = 0 }
+  fake.api.wl_get_camera_position = function() return { x = cam.x, y = cam.y, z = cam.z } end
+  fake.api.wl_get_camera_rotation = function() return { x = cam.roll, y = cam.pitch, z = cam.yaw } end
+  local function frame(x)
+    cam.x = x
+    local oa = portal.update({ layer = "Portal A", prefix = "PRJ_", point_names = names_a })
+    local ob = portal.update({ layer = "Portal B", prefix = "PRJ_", point_names = names_b })
+    return oa, ob
+  end
+  frame(460)
+  local ra, rb = frame(540)
+  check(ra.cross_fired == true, "portal A fired")
+  check(rb.cross_fired == false and rb.crossed_plane == false, "portal B never saw a side change")
+  local keys = 0
+  for _ in pairs(portal.cross_state) do keys = keys + 1 end
+  check(keys == 2, "one state entry per portal (" .. keys .. "), not one for the camera")
+  portal.reset_plane("PRJ_", { layer = "Portal A" })
+  local r2a = portal.update({ layer = "Portal A", prefix = "PRJ_", point_names = names_a })
+  check(r2a.cross_fired == false, "after reset_plane the next frame cannot fire (G-3)")
+  check(chain_ok(fake, "Portal B", "PRJ_", rb.frame_count, rb.pool_size), "portal B untouched")
+  cases.uninstall()
 end)
 
 -- ------------------------------------------------------------ report

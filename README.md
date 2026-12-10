@@ -21,8 +21,8 @@ src/polygon.lua         normalize, convexity, half-planes, containment, border e
 src/projection.lua      camera basis, perspective/orthographic, clipping, divide, pixels
 src/parallelogram.lua   polygon -> strips -> paired parallelograms
 src/frame_solver.lua    parallelograms -> relative transforms -> 7 UI options
-src/portal.lua          the only module that calls wl_* functions: box pool + the per-frame loop (portal.update)
-src/main.lua            geometry only: solve / reconstruct / restore_image / validate_result / plane_state
+src/portal.lua          the only module that calls wl_* functions: box pool + the per-frame loop (portal.update, on_cross)
+src/main.lua            geometry only: solve / reconstruct / restore_image / validate_result / plane_state / cross_test
 tests/test_all.lua      automated tests (projection, geometry, transforms, portal chain on a fake engine)
 tests/cases.lua         deterministic random scenes, named scenes, fake engine
 tests/sandbox_check.lua runs the bundle with the game sandbox's missing functions removed
@@ -191,6 +191,18 @@ back, and stops on the first mismatch.
      `portal.update` and returned as `engine_error` with the original message.
    - **Visibility:** if all points are behind the camera, `portal.update` returns `not_visible` and hides the chain
      (`wl_set_object_visibility(PRJ_1, false, true)`, `result.hidden = true`). The next successful apply shows it again.
+    - **Crossing the portal plane:** `on_plane_cross` is the raw sign change of the camera distance to the
+      (infinite) plane, so it also fires when you walk past the *side* of a portal. `on_cross` is the accepted
+      one: the segment's hit point must lie inside the aperture (`hit_margin`, negative outside) and the projected
+      aperture must cover the whole viewport at a camera 25% of the portal size **before** the crossing point.
+      `portal.update` remembers the previous camera position and the last definite side per portal, holds the frame
+      after a fire (`cross_cooldown`), refuses a step above `max_step` (a player teleport, `cross_suppressed =
+      "step_span"`), and stops after `cross_limit` accepted crossings inside `cross_window` frames
+      (`cross_storm`). Pass `portal_moved = true` on the frame where you move the point props, or call
+      `WF.portal.reset_plane("PRJ_")`, to re-anchor that state. `on_fullscreen` now fires once when the image
+      STARTS covering the screen and `on_fullscreen_exit` when it stops, so one pass cannot teleport you again
+      on the next frame. `WF.main.cross_test` is the same test for a caller that keeps its own state
+      (DOCUMENTATION.md section 5).
 3. **Spawn quota:** the game spawns only about 3 new props per executed chunk. If the result is
    `spawn_quota`, run the same call again; existing objects are reused. A first run with many points (or after the
    layer was deleted) may need a few frames.

@@ -3,6 +3,7 @@
 --   lua tools/build_bundle.lua
 -- In the game, execute the bundle once; it defines the global table WF:
 --   WF.portal.update(opts), WF.portal.remove_chain("PRJ_"),
+--   WF.portal.reset_plane("PRJ_"),
 --   WF.main.solve(input), WF.main.cross_test(points, camera, prev_pos, proj, viewport)
 
 local order = { "vector", "matrix", "polygon_clip", "polygon", "projection",

@@ -82,3 +82,12 @@ lua53 tests/test_all.lua  -> passed 8896, failed 0   (was 8852, +44 crossing che
 lua53 tests/sandbox_check.lua -> sandbox check passed
 dist/game_bundle.lua rebuilt, 104331 bytes (WF.main.cross_test, main.FLOAT_EPS, main.COVER_BACK)
 nothing was executed in the game: the new tests are pure geometry only
+
+# 2026-12-10 21:54 (+01:00) OFFLINE Lua 5.3 - crossing wired into the loop (PLAN_CROSSING.md batch B)
+lua53 tests/test_all.lua  -> passed 8932, failed 0   (was 8896, +36 crossing-state checks)
+lua53 tests/sandbox_check.lua -> sandbox check passed
+dist/game_bundle.lua rebuilt, 115934 bytes (portal.cross_state, decide_cross, portal.reset_plane,
+on_cross, on_fullscreen_exit, cross_candidate, cross_suppressed, cross_storm, plane_step)
+the fake engine drives the camera position and rotation frame by frame, so the state machine is
+covered offline; the game's own camera timing across a teleport is still not measured.
+nothing was executed in the game.
