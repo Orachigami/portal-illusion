@@ -253,10 +253,15 @@ function main.solve(input)
                   absolute = f.absolute, local_transform = f.local_transform }
   end
 
+  local viewport_area, cover_area = vp.width * vp.height, polygon.area(poly)
   local result = {
     status = "ok",
     -- the polygon is already clipped to the viewport, so equal area = full cover
-    fills_screen = polygon.area(poly) >= vp.width * vp.height * (1 - main.FULLSCREEN_TOL),
+    fills_screen = cover_area >= viewport_area * (1 - main.FULLSCREEN_TOL),
+    -- the same measurement as a NUMBER: a latch that ENTERS at one threshold and EXITS
+    -- at another needs the ratio, not the boolean (PLAN_CROSSING.md section H-1)
+    cover_area = cover_area,
+    cover_ratio = cover_area / viewport_area,
     polygon = poly,
     vertex_count = #poly,
     frame_count = #frames,

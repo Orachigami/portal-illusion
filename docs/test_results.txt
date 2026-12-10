@@ -91,3 +91,16 @@ on_cross, on_fullscreen_exit, cross_candidate, cross_suppressed, cross_storm, pl
 the fake engine drives the camera position and rotation frame by frame, so the state machine is
 covered offline; the game's own camera timing across a teleport is still not measured.
 nothing was executed in the game.
+
+# 2026-12-11 00:50 (+01:00) OFFLINE Lua 5.3 - fullscreen latch band and COMMIT band (PLAN_CROSSING.md batch C)
+lua53 tests/test_all.lua  -> passed 8963, failed 0   (was 8932, +31 fullscreen/commit checks)
+lua53 tests/sandbox_check.lua -> sandbox check passed
+dist/game_bundle.lua rebuilt, 124918 bytes (main.cover_area / cover_ratio, portal.commit_chain, portal.uncommit,
+cover_enter, cover_exit, commit_fullscreen, fullscreen_committed, committed_boxes)
+the coverage measurement is pinned to exact ratios (1.0, 0.997, 0.99, 0.998, 0.9995), because at
+100 cm with fov 90 on 1920x1080 one centimetre of the portal plane is 9.6 px, so a rectangle centred
+at 200r - 250 with half-width hy clips to exactly r of the viewport area. The commit checks read the
+pool back from the fake engine: every box and the render target hold IDENTITY_PARAMS while the solve
+asked for a box that differs from identity by 5e-4.
+the write cost of a COMMITTED frame (every pool box, verified unless verify = false) is counted offline
+only; nothing was executed in the game.

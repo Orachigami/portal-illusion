@@ -170,9 +170,12 @@ r.status          "ok" or "error"
 r.vertex_count    vertices of the clipped screen polygon (3..10)
 r.frame_count     boxes used
 r.fills_screen    true when the portal image covers the whole screen
+r.cover_ratio     the clipped aperture over the viewport area: what the latch tests (§ 4)
 r.behind_camera   points behind the camera (all → the chain is hidden)
 r.crossed_plane   the camera changed side of the portal plane since the last frame
 r.cross_fired     portal.update accepted a crossing (the fields are § 5)
+r.fullscreen_committed  the latch is closed, so the chain is held at identity (§ 4)
+r.committed_boxes  pool boxes written with IDENTITY_PARAMS this frame
 r.verification    max_vertex_distance, areas (self-check, px / px²)
 ```
 
@@ -277,7 +280,9 @@ skipped (the screen clips them), so **no boxes are needed**:
 full-screen layer. `portal.update` writes the zero-frame chain: the render target
 is parented directly under the layer.
 
-Use `on_fullscreen = function(result) … end` to get a callback on those frames.
+`on_fullscreen` fires ONCE when the image STARTS covering the screen and `on_fullscreen_exit`
+when it stops; while that latch is closed the whole chain is held at `IDENTITY_PARAMS`, which
+is the subject of "Fullscreen: the commit band" below.
 
 ![covering_screen: the polygon covers the viewport, 0 boxes](examples/covering_screen.svg)
 
@@ -392,7 +397,8 @@ accepted crossing per pass:
 - `prev_camera` is now an OVERRIDE of what the loop remembers; `portal.reset_plane(prefix)`
   drops the state, and the frame after it cannot fire — that is the price of re-anchoring.
 - `on_fullscreen` fires on the ENTER edge only and `on_fullscreen_exit` on the EXIT edge,
-  so one pass through a fullscreen portal cannot teleport you again on the next frame.
+  so one pass through a fullscreen portal cannot teleport you again on the next frame. The
+  two edges sit at different coverage values, see the next section.
 - An error frame carries the crossing fields (`cross_fired` was decided before projection)
   but no fullscreen edge: the crossing frame is usually one the solver cannot draw.
 
@@ -406,6 +412,40 @@ screen" does not:
 The sample is placed **before** the crossing point, never on the plane: on the plane the
 projection is degenerate, and the crossing frame is usually an edge-on sliver — which is
 also why `on_plane_cross` runs before projection in `portal.update`.
+
+### Fullscreen: the commit band
+
+`main.solve` reports coverage as a number next to the boolean: `cover_ratio` is the clipped
+aperture's area over the viewport area (`cover_area` is that area in px²).
+
+The latch ENTERS at `cover_enter = 0.999` and EXITS at `cover_exit = 0.995`. Two thresholds
+because one is what flickers: `fills_screen` allows a relative area error of
+`FULLSCREEN_TOL = 1e-6`, one hair, and a camera walking near the aperture edge crosses that
+hair every frame. With `cover_exit` below `cover_enter`, a measurement between the two
+changes nothing. Keep `cover_exit` below `cover_enter` or the band closes and the latch
+flaps again.
+
+While the latch is closed the chain is **COMMITTED**: every box of the pool holds
+`portal.IDENTITY_PARAMS`, and so does the render target, so the intersection of the chain
+is exactly the viewport rect, the image fills it, and no sliver of the real world is
+possible at either edge of the illusion. What the frame solved is NOT written, but it is
+still measured — the measurement is what decides the EXIT edge. The cost is writes, not
+spawns, because the pool already exists; `committed_boxes` counts the boxes written.
+
+- `portal.commit_chain(prefix, opts, pool)` does those writes for your own chain. Pass
+  `pool = portal.pool_for_points(#points)`; without it the cached chain's pool is used,
+  and with no cache either it answers `missing_chain` instead of writing anything.
+- `portal.uncommit(prefix, opts)` writes the real shape on the NEXT frame. If the coverage
+  still measures full, the latch ENTERS again on the frame after that, and `on_fullscreen`
+  fires once more. This is the lever for "end the illusion now": the EXIT edge cannot do
+  it, because a COMMITTED chain keeps measuring full coverage for as long as it is committed.
+- `commit_fullscreen = false` keeps the edges and the fields but writes the solved shape
+  every frame, which brings the edge sliver back.
+- A COMMITTED chain is NOT hidden by a frame in which all points are behind the camera: an
+  identity chain has no stale picture, it IS the illusion. `on_behind` still fires, and
+  `result.behind` is still true, so your code can see what happened.
+- A committed frame reports `pool_size` like any other, and `fullscreen_committed` even on
+  an error frame, whose coverage was not measurable.
 
 ### Several portals
 
@@ -525,6 +565,9 @@ options = {
 | `max_step` | `4 × portal size` | a bigger step is a teleport: no crossing for it; `false` turns the rule off |
 | `cross_cooldown` | `1` | frames after a fired crossing in which none may fire |
 | `cross_window` / `cross_limit` | `90` / `5` | the storm bound: more than `cross_limit` accepted crossings inside `cross_window` frames stops the firing |
+| `cover_enter` | `0.999` | the fullscreen latch ENTERS when `result.cover_ratio` reaches this fraction of the viewport area |
+| `cover_exit` | `0.995` | and EXITS below this: two thresholds so a coverage measurement between them changes nothing |
+| `commit_fullscreen` | `true` | while the latch is closed every pool box is written with `IDENTITY_PARAMS` (see § 4) |
 | `on_plane_cross` | — | the raw sign change between the two camera positions, before projection |
 | `on_cross` | — | the accepted crossing, after the mode filter and the state |
 | `on_behind` | — | called every run with all points behind |

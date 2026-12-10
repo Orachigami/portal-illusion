@@ -284,21 +284,28 @@ Engine errors are Lua errors; `portal.update` catches them as `engine_error`.
   `set_chain_visible(prefix, visible, opts)`, `remove_chain(prefix, opts)` (deletes
   the whole pool, returns the number deleted), `restore_image(opts)` (hand-built chains;
   pool spares are read like any box and contribute the identity, so no special case),
-  `clear_cache()` (also drops the per-portal crossing state), `reset_plane(prefix, opts)`.
+  `clear_cache()` (also drops the per-portal loop state), `reset_plane(prefix, opts)` (the
+  plane half of that state only), `commit_chain(prefix, opts, pool)` (writes
+  `IDENTITY_PARAMS` into every pool box and the render target - the COMMIT band),
+  `uncommit(prefix, opts)` (opens the fullscreen latch: the next frame writes the solved
+  shape instead).
 - Loop: `portal.apply(result, opts)` — `main.validate_result` first (nothing
   written when it fails: `invalid_result`), then `apply_chain`. `portal.update(opts)`
   is the per-frame entry point (`WF.portal.update{ layer = …, prefix = … }`):
   point discovery (`point_001, point_002, …` while they exist) → `read_points` →
   `read_viewport` → `ui_model` → `read_camera` → `decide_cross` (`main.cross_test` plus
   the per-portal state, which is what fires `on_plane_cross` raw and `on_cross` accepted)
-  → `main.solve` → `portal.apply` → visibility, the `on_behind` / `on_fullscreen` /
-  `on_fullscreen_exit` edges, all inside one `pcall` so a `wl_*` error comes back as
-  `engine_error`. The loop body is a local function; `portal.update` is the only public
-  entry. `decide_cross` runs BEFORE the solve on purpose: the frame in which you cross the
-  plane is usually one the solver refuses (`not_visible`, `degenerate_polygon`), and the
-  crossing must still fire. `portal.cross_state` is keyed like `portal.cache`,
-  `layer .. "|" .. prefix`, and carries `frames`, `last_sign`, `cooldown`,
-  `cross_frames`, `prev_camera`, `last_fullscreen`.
+  → `main.solve` → the fullscreen latch (`cover_enter` / `cover_exit` edges) → `portal.apply`
+  OR `portal.commit_chain` (the latch decides which) → visibility and the `on_behind` /
+  `on_fullscreen` / `on_fullscreen_exit` edges, all inside one `pcall` so a `wl_*`
+  error comes back as `engine_error`. The loop body is a local function; `portal.update`
+  is the only public entry. `decide_cross` runs BEFORE the solve on purpose: the frame in
+  which you cross the plane is usually one the solver refuses (`not_visible`,
+  `degenerate_polygon`), and the crossing must still fire. `portal.cross_state` is keyed
+  like `portal.cache`, `layer .. "|" .. prefix`, and carries `frames`, `last_sign`,
+  `cooldown`, `cross_frames`, `prev_camera`, `fullscreen_committed`, `force_apply`. A
+  COMMITTED frame never runs `apply_chain`, which is where `pool_size` usually comes from,
+  so the loop sets `result.pool_size` itself.
 
 ### main.lua
 
@@ -315,6 +322,12 @@ Engine errors are Lua errors; `portal.update` catches them as `engine_error`.
   `FLOAT_EPS = 1e-7` absolute (the single-precision floor of a camera coordinate near
   1e5 cm: without it a still camera flaps sides every frame), `COVER_BACK = 0.25` of
   the portal size (how far before the crossing point the coverage sample sits).
+- Coverage is reported twice by `main.solve`: the boolean `fills_screen` (the 1e-6 tolerance
+  makes it one hair wide) and the numbers `cover_area` / `cover_ratio`. The fullscreen latch
+  in `portal` tests the NUMBERS, so ENTER and EXIT can sit at different values; the ratio
+  also lets a test pin coverage to an exact figure - a plane-parallel rectangle 100 cm away
+  with fov 90 on a 1920x1080 viewport gives 9.6 px per centimetre, so a rectangle of half
+  width `hy` and centre `200r - 250` clips to exactly `r` of the viewport area.
 
 ## 6. Game functions used
 

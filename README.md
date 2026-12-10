@@ -203,6 +203,15 @@ back, and stops on the first mismatch.
       STARTS covering the screen and `on_fullscreen_exit` when it stops, so one pass cannot teleport you again
       on the next frame. `WF.main.cross_test` is the same test for a caller that keeps its own state
       (DOCUMENTATION.md section 5).
+    - **Fullscreen commit band:** the latch ENTERS at 0.999 of the viewport area
+      (`result.cover_ratio`) and EXITS at 0.995 (`cover_enter` / `cover_exit`) - two values,
+      because `fills_screen` is one hair wide and a camera walking near the aperture edge
+      crosses that hair every frame. While the latch is closed every pool box is written
+      with `IDENTITY_PARAMS` (`WF.portal.commit_chain("PRJ_", opts, pool)`), so the chain
+      cuts exactly the viewport rect and no sliver of the real world shows at either edge;
+      the frame is still MEASURED, only not drawn. `WF.portal.uncommit("PRJ_")` writes the
+      real shape on the next frame, and a COMMITTED chain is never hidden by a frame whose
+      points are all behind the camera.
 3. **Spawn quota:** the game spawns only about 3 new props per executed chunk. If the result is
    `spawn_quota`, run the same call again; existing objects are reused. A first run with many points (or after the
    layer was deleted) may need a few frames.

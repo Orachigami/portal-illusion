@@ -1,4 +1,4 @@
-# Portal crossing plan (batch A: geometry, batch B: the loop - C and D still pending)
+# Portal crossing plan (batches A, B and C executed - D, the arbitration pass, pending)
 
 Goal: a teleport fires only when the camera really passes through the portal
 aperture. Today's "cross on plane" trigger also fires when the camera crosses
@@ -186,12 +186,18 @@ trigger.
 
 ## H. Fullscreen teleport: latch with a commit band, not a delay
 
-**Partly executed (batch B):** H-3's edge exists now - `on_fullscreen` fires ONCE on the
-frame the image STARTS covering the screen, `on_fullscreen_exit` ONCE when it stops, so one
-pass cannot teleport you twice, and the caller has the END of the illusion to restore the
-real shape. H-1 (coverage hysteresis: ENTER above 0.999, EXIT below 0.995 of the viewport
-area, so a jittery frame cannot flap the latch) and H-2 (COMMIT: write `IDENTITY_PARAMS`
-into every box of the pool at the ENTER edge) are batch C.
+**Executed (batch C, all three parts):** H-1 is `cover_enter` / `cover_exit` (0.999 / 0.995)
+tested against `main.solve`'s new `cover_ratio`, so a measurement that dips between the two
+thresholds changes nothing and the latch cannot flap; H-2 is `portal.commit_chain(prefix, opts,
+pool)`, called by the loop on every COMMITTED frame in place of `portal.apply`: every pool box
+holds `IDENTITY_PARAMS`, the chain's intersection IS the viewport rect, and the frame the solver
+computed is measured but not drawn. H-3 stands: the ENTER edge is where the teleport happens,
+never the EXIT edge. The extra lever the plan asked for is `portal.uncommit(prefix, opts)` - the
+EXIT edge cannot end a COMMITTED illusion, because a COMMITTED chain keeps measuring full
+coverage, so the caller gets an explicit "write the real shape next frame" call. A COMMITTED
+frame is never hidden by an all-behind frame either (an identity chain has no stale picture,
+it IS the illusion), and it still reports `pool_size`, which `apply_chain` would have set.
+
 
 Your tradeoff is real, and the leak you describe has a specific cause:
 
@@ -339,8 +345,17 @@ from the stored definite side (with `crossed_plane` still false, which is the po
 beyond the list: cooldown (`cross_cooldown`), the storm bound (`cross_storm`), the step
 gate (`step_span` plus `plane_step` on every frame), one state entry per portal
 (`layer|prefix`), `reset_plane`, and the ENTER/EXIT fullscreen edges - 7 tests, 36 checks.
-What is left is the commit band (batch C) and the arbitration pass (batch D): nothing in
-section C's 20-21 rows is testable until `portal.update_all` exists.
+What is left is the arbitration pass (batch D): nothing in section C's 20-21 rows is testable
+until `portal.update_all` exists.
+
+**Batch C status:** the latch and the commit band, 3 tests, 31 checks. The coverage measurement
+is PINNED to an exact number rather than approximated: at 100 cm from the camera with fov 90 on
+a 1920x1080 viewport 1 cm of the portal plane is 9.6 px, so a plane-parallel rectangle of half
+width `hy` centred at `200r - 250` clips to exactly `r` of the viewport area. That makes the
+hysteresis testable frame by frame: ENTER at 1.0, HOLD at 0.997 (where `fills_screen` already
+says FALSE - the point of the band), EXIT at 0.99, NO re-entry at 0.998, ENTER at 0.9995. The
+commit tests assert every pool box AND the render target read back as `IDENTITY_PARAMS` while
+the solve asks for a box that is measurably not identity, then `uncommit` and the write-back.
 
 1. cross the plane 5 portal-widths outside the polygon -> no crossing fires.
 2. cross through the polygon, camera facing it, far away -> fires with

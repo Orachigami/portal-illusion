@@ -1565,6 +1565,109 @@ test("loop: the crossing state is per portal, and reset_plane drops it", functio
   cases.uninstall()
 end)
 
+-- The fullscreen latch and the COMMIT band: PLAN_CROSSING.md sections H-1 / H-2 (batch C).
+-- 100 cm from the camera with fov 90 and a 1920x1080 viewport, 1 cm of the portal plane is
+-- 9.6 px, so a plane-parallel rectangle of half-extents (150, 200) cm centred at y = 200r - 250
+-- is clipped by the viewport borders to a width of exactly 200r cm: the coverage measurement
+-- becomes the number r. That is how these tests set the ratio to a chosen value.
+local function cover_rect(r) return portal_rect(100, 200 * r - 250, 0, 150, 200) end
+
+test("loop: the latch ENTERS at 0.999 and EXITS at 0.995, so the coverage dip does not flicker", function()
+  portal.clear_cache()
+  local fake, cam, objs = cross_fake(cover_rect(1.0002))
+  local go, enter, exit_edge = walker(fake, cam), 0, 0
+  local function cb()
+    return { on_fullscreen = function() enter = enter + 1 end,
+      on_fullscreen_exit = function() exit_edge = exit_edge + 1 end }
+  end
+  local function frame(r)
+    local pts = cover_rect(r)
+    for k = 1, 4 do objs[k].pos = pts[k] end
+    return go(0, 0, 0, cb())
+  end
+  local r1 = frame(1.0002)
+  check(r1.status == "ok", "covering frame solves: " .. tostring(r1.code))
+  near(r1.cover_ratio, 1, 1e-9, "clipped to the viewport: ratio 1")
+  check(r1.fullscreen_enter == true and r1.fullscreen_committed == true, "the ENTER edge")
+  local r2 = frame(0.997)
+  check(r2.fills_screen == false, "the 1e-6 boolean says it is NOT covering")
+  near(r2.cover_ratio, 0.997, 1e-9, "measured ratio")
+  check(r2.fullscreen_exit == false and r2.fullscreen_committed == true,
+    "the latch holds: 0.997 is above the EXIT threshold")
+  local r3 = frame(0.99)
+  near(r3.cover_ratio, 0.99, 1e-9, "measured ratio")
+  check(r3.fullscreen_exit == true and r3.fullscreen_committed == false, "below 0.995: the EXIT edge")
+  local r4 = frame(0.998)
+  near(r4.cover_ratio, 0.998, 1e-9, "measured ratio")
+  check(r4.fullscreen_enter == false and r4.fullscreen_committed == false,
+    "between the two thresholds nothing re-enters: this is the band")
+  local r5 = frame(0.9995)
+  near(r5.cover_ratio, 0.9995, 1e-9, "measured ratio")
+  check(r5.fullscreen_enter == true, "0.9995 crosses ENTER")
+  check(enter == 2 and exit_edge == 1, "two ENTERs, one EXIT (" .. enter .. "/" .. exit_edge ..
+    "): a boolean latch would have made three of each")
+  cases.uninstall()
+end)
+
+test("loop: COMMIT holds every pool box at identity; uncommit writes the solved shape", function()
+  portal.clear_cache()
+  local fake, cam, objs = cross_fake(cover_rect(1.0002))
+  local go = walker(fake, cam)
+  local r1 = go(0, 0, 0)
+  check(r1.fullscreen_enter == true, "committed on frame 1")
+  check(r1.committed_boxes == r1.pool_size, "every box at identity (" ..
+    tostring(r1.committed_boxes) .. "/" .. tostring(r1.pool_size) .. ")")
+  local function identity(i)
+    local o = fake.objects["PRJ_" .. i]
+    if not (o and o.float) then return false end
+    for j = 1, #frame_solver.PARAM_NAMES do
+      local nm = frame_solver.PARAM_NAMES[j]
+      if o.float[nm] ~= portal.IDENTITY_PARAMS[nm] then return false end
+    end
+    return true
+  end
+  check(identity(1) and identity(r1.pool_size), "the used box and the deepest spare alike")
+  local img = fake.objects["PRJ_IMG"]
+  check(img.float.XScale == 1 and img.float.RotationOffset == 0,
+    "the render target is at identity too, so the image fills the viewport")
+  -- a shape that is NOT the viewport rect: the frame is measured, and NOT drawn
+  local pts = cover_rect(0.9995)
+  for k = 1, 4 do objs[k].pos = pts[k] end
+  local r2 = go(0, 0, 0)
+  check(r2.fullscreen_committed == true and r2.fullscreen_exit == false, "still committed")
+  check(r2.frames and r2.frames[1] and math.abs(r2.frames[1].params.XScale - 1) > 1e-4,
+    "the solve asks for a box that is NOT identity")
+  check(identity(1), "and the box stays identity anyway: the commit band writes no shape")
+  check(portal.uncommit("PRJ_", { layer = "Portal UI Layer" }) == true, "the caller opens the latch")
+  local r3 = go(0, 0, 0)
+  check(r3.fullscreen_enter == false and r3.fullscreen_committed == false,
+    "the uncommit frame writes the real shape instead of re-entering")
+  near(fake.objects["PRJ_1"].float.XScale, r3.frames[1].params.XScale, 1e-6,
+    "the solved shape is written back")
+  check(r3.committed_boxes == nil, "nothing committed on that frame")
+  local r4 = go(0, 0, 0)
+  check(r4.fullscreen_enter == true and r4.committed_boxes == r4.pool_size,
+    "and the next covering frame commits again, firing ENTER once more")
+  cases.uninstall()
+end)
+
+test("loop: a COMMITTED chain is not hidden by a frame the solver cannot draw", function()
+  portal.clear_cache()
+  local fake, cam = cross_fake(portal_rect(500, 0, 0, 200, 150))
+  local go = walker(fake, cam)
+  local r1 = go(400, 0, 0)
+  check(r1.fullscreen_enter == true and r1.committed_boxes == r1.pool_size,
+    "the portal covers the screen from 100 cm in front")
+  local r2 = go(2500, 0, 0)
+  check(r2.code == "not_visible" and r2.behind == true, "every point is behind: no coverage measured")
+  check(r2.hidden == nil and r2.fullscreen_committed == true,
+    "the illusion is NOT ended, and the chain is NOT hidden")
+  check(r2.committed_boxes == r1.pool_size, "identity is written again instead")
+  check(r2.cross_suppressed == "step_span", "and that jump is not read as a crossing")
+  check(fake.objects["PRJ_1"].visible ~= false, "the chain is still on screen")
+  cases.uninstall()
+end)
+
 -- ------------------------------------------------------------ report
 print(string.format("\npassed %d, failed %d", passed, failed))
 for i = 1, #failures do print("  FAIL " .. failures[i]) end

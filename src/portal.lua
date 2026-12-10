@@ -401,6 +401,63 @@ function portal.apply_chain(result, opts)
   return true, chain
 end
 
+-- H-2: the COMMITTED state of a fullscreen portal (PLAN_CROSSING.md section H). Every
+-- pool box gets IDENTITY_PARAMS, so the intersection of the chain is exactly the viewport
+-- rect and the render target fills it: no sliver of the real world is possible at either
+-- edge of the illusion, and the coverage cannot flicker, because the chain is BINARY -
+-- full cover, or the actual shape. The pool already exists, so this costs WRITES (7
+-- per box plus the image), not SPAWNS: that is the payoff of the box-pool work.
+-- opts = { layer = ..., prefix = ..., verify = ... }; pool is the number of boxes the
+-- chain should hold (portal.pool_for_points(#points)), or nil to keep the cached chain's
+-- pool. Returns true, { boxes, pool } | false, { code, message }; with no cached chain
+-- and no pool argument it answers missing_chain instead of writing anything.
+function portal.commit_chain(prefix, opts, pool)
+  opts = opts or {}
+  prefix = prefix or "PRJ_"
+  local chain
+  if pool then
+    -- the loop always knows the pool size (portal.pool_for_points(#points)), so the
+    -- chain - and the UI layer under it - are created exactly as portal.apply would
+    local c, e = portal.ensure_chain(prefix, pool, opts)
+    if not c then return false, e end
+    chain = c
+  else
+    local lname = (opts and opts.layer) or portal.config.layer_name
+    chain = portal.cache[lname .. "|" .. prefix]
+    if not chain then
+      return false, { code = "missing_chain",
+        message = "no chain cached for '" .. prefix .. "' under '" .. lname ..
+          "': call portal.apply once, or pass the pool size" }
+    end
+  end
+  local write = (opts.verify == false) and portal.write_params or portal.write_and_verify
+  for i = 1, #chain.boxes do
+    local ok, we = write(chain.boxes[i], portal.IDENTITY_PARAMS)
+    if not ok then
+      we.message = prefix .. i .. ": " .. we.message
+      return false, we
+    end
+  end
+  -- the image goes to identity too: with every box at identity the inverse of the
+  -- parent chain IS the identity, which is what fills the viewport
+  local ok, we = write(chain.image, portal.IDENTITY_PARAMS)
+  if not ok then
+    we.message = prefix .. "IMG: " .. we.message
+    return false, we
+  end
+  if chain.hidden ~= false then
+    wl_set_object_visibility(chain.boxes[1] or chain.image, true, true)
+    chain.hidden = false
+  end
+  -- the content options keep working while COMMITTED: the color and image_options are
+  -- not part of the transform, so they are still written
+  portal.style_image(chain.image, opts)
+  -- every box counts as used, so the next real apply writes the solved shape back into
+  -- the boxes it needs and returns the rest to identity through its usual spare path
+  chain.used = #chain.boxes
+  return true, { boxes = #chain.boxes, pool = chain.pool, partial = chain.partial == true }
+end
+
 -- RenderWidth / RenderHeight are integer options of UIRenderTarget.
 function portal.set_render_size(obj, w, h)
   wl_set_object_integer_option(obj, "RenderWidth", math.floor(w + 0.5))
@@ -569,10 +626,27 @@ function portal.cross_key(opts)
 end
 -- The caller owns the teleport (which world the player is in is game policy, not
 -- geometry), so this is what it needs to keep its own side state straight after moving
--- the player or the portal.
+-- the player or the portal. Only the PLANE part is cleared: moving a portal does not
+-- end a fullscreen illusion, so the latch (see portal.uncommit) survives this call.
 function portal.reset_plane(prefix, opts)
   local lname = (opts and opts.layer) or portal.config.layer_name
-  portal.cross_state[lname .. "|" .. (prefix or "PRJ_")] = nil
+  local st = portal.cross_state[lname .. "|" .. (prefix or "PRJ_")]
+  if not st then return false end
+  st.prev_camera, st.last_sign, st.cooldown, st.cross_frames = nil, 0, 0, {}
+  return true
+end
+
+-- The other half of the same state entry: the fullscreen latch. Uncommitting writes
+-- the solved shape on the NEXT frame instead of the identity chain; if the coverage
+-- still measures full, the latch ENTERS again on that frame and on_fullscreen fires a
+-- second time. That is the caller's lever for "show the real world now", which the
+-- EXIT edge alone cannot give, because a COMMITTED chain stays measurable forever.
+function portal.uncommit(prefix, opts)
+  local lname = (opts and opts.layer) or portal.config.layer_name
+  local st = portal.cross_state[lname .. "|" .. (prefix or "PRJ_")]
+  if not st then return false end
+  st.fullscreen_committed, st.force_apply = false, true
+  return true
 end
 
 local CROSS_MODES = { ["aperture+cover"] = true, ["aperture"] = true, ["plane"] = true }
@@ -693,17 +767,31 @@ local function update_unprotected(opts)
   local key = portal.cross_key(opts)
   local st = portal.cross_state[key]
   if not st then
-    st = { frames = 0, last_sign = 0, cooldown = 0, cross_frames = {}, last_fullscreen = false }
+    st = { frames = 0, last_sign = 0, cooldown = 0, cross_frames = {},
+           fullscreen_committed = false, force_apply = false }
     portal.cross_state[key] = st
   end
+  -- The fullscreen latch, H-1 hysteresis (PLAN_CROSSING.md section H): the latch ENTERS
+  -- at opts.cover_enter (0.999 of the viewport area) and EXITS at opts.cover_exit
+  -- (0.995). Two thresholds are the point: main.solve's fills_screen boolean has a
+  -- 1e-6 tolerance, one hair, and a camera walking near the aperture edge crosses that
+  -- hair every frame, which is a flicker and a repeated trigger. cover_exit must stay
+  -- below cover_enter or the band closes and the latch flaps again.
   local function fullscreen_edges(res)
-    -- ENTER and EXIT, not "covering": on_fullscreen fires once when the image starts to
-    -- cover the screen and on_fullscreen_exit once when it stops (PLAN_CROSSING.md section D-7).
-    local now = res.fills_screen == true
-    local enter = now and st.last_fullscreen ~= true
-    local leave = (not now) and st.last_fullscreen == true
-    st.last_fullscreen = now
+    local ratio = res.cover_ratio
+    if ratio == nil then ratio = res.fills_screen == true and 1 or 0 end
+    local enter, leave = false, false
+    if st.force_apply then
+      -- portal.uncommit asked for the real shape once: the latch re-opens from here
+      st.force_apply, st.fullscreen_committed = false, false
+    elseif not st.fullscreen_committed and ratio >= (opts.cover_enter or 0.999) then
+      st.fullscreen_committed, enter = true, true
+    elseif st.fullscreen_committed and ratio <= (opts.cover_exit or 0.995) then
+      st.fullscreen_committed, leave = false, true
+    end
+    res.cover_ratio = ratio
     res.fullscreen_enter, res.fullscreen_exit = enter, leave
+    res.fullscreen_committed = st.fullscreen_committed
     if enter and opts.on_fullscreen then opts.on_fullscreen(res) end
     if leave and opts.on_fullscreen_exit then opts.on_fullscreen_exit(res) end
   end
@@ -714,6 +802,16 @@ local function update_unprotected(opts)
     -- on_cross is the accepted crossing: filtered by cross_mode and by the state.
     if cross.crossed and opts.on_plane_cross then opts.on_plane_cross(cross) end
     if fired and opts.on_cross then opts.on_cross(cross) end
+  end
+  -- every failure this frame can produce carries the crossing fields with it
+  local function copy_cross(f)
+    if not cross then return end
+    f.plane_distance, f.camera_on_plane, f.crossed_plane =
+      cross.distance, cross.on_plane, cross.crossed
+    f.plane_step, f.cross_candidate, f.cross_fired, f.cross_mode =
+      cross.step, cross.cross_candidate == true, fired == true, cross.cross_mode
+    if suppressed then f.cross_suppressed = suppressed end
+    if storm then f.cross_storm = true end
   end
   local input = {
     points = points,
@@ -735,34 +833,62 @@ local function update_unprotected(opts)
     if suppressed then result.cross_suppressed = suppressed end
     if storm then result.cross_storm = true end
   end
+  local pool_needed = portal.pool_for_points(#names)
+  if result.status == "ok" then
+    -- apply_chain usually reports pool_size; a COMMITTED frame never runs it, so the
+    -- loop says it instead and the caller still knows the size of its chain
+    result.pool_size = pool_needed
+  end
+  if result.status == "ok" then result.pool_size = pool_needed end
   if result.status ~= "ok" then
-    -- all points behind the view: hide the chain instead of leaving a stale picture
+    -- all points behind the view: hide the chain instead of leaving a stale picture,
+    -- unless the fullscreen latch is CLOSED: an identity chain has no stale picture, it
+    -- IS the illusion, and a frame the solver cannot draw must not end it
+    -- (PLAN_CROSSING.md section H-2).
     if result.code == "not_visible" and result.behind_camera == #points then
       result.behind = true
-      if not opts.keep_visible_behind then
+      if not opts.keep_visible_behind and not st.fullscreen_committed then
         result.hidden = portal.set_chain_visible(opts.prefix or "PRJ_", false, opts)
       end
       if opts.on_behind then opts.on_behind(result) end
     end
+    if st.fullscreen_committed and opts.commit_fullscreen ~= false then
+      local cc, info = portal.commit_chain(opts.prefix or "PRJ_", opts, pool_needed)
+      if cc then result.committed_boxes = info.boxes else result.commit_error = info.code end
+    end
+    -- The latch state is reported even here: this frame measured no coverage, but the
+    -- illusion it is running (or not) is still the answer the caller needs.
+    result.fullscreen_committed = st.fullscreen_committed
+    result.fullscreen_enter, result.fullscreen_exit = false, false
     -- No fullscreen edge here: an error frame carries no MEASURED coverage (the crossing
-    -- frame is usually one of them), so the state stays as it was.
+    -- frame is usually one of them), so the latch stays as it was.
     return result
   end
-  local ok, ae = portal.apply(result, opts)
-  if not ok then
-    local f = fail("apply", ae)
-    f.point_names = names
-    if cross then
-      f.plane_distance, f.camera_on_plane, f.crossed_plane =
-        cross.distance, cross.on_plane, cross.crossed
-      f.plane_step, f.cross_candidate, f.cross_fired, f.cross_mode =
-        cross.step, cross.cross_candidate == true, fired == true, cross.cross_mode
-      if suppressed then f.cross_suppressed = suppressed end
-      if storm then f.cross_storm = true end
-    end
-    return f
-  end
+  -- The latch runs BEFORE the write on purpose: the ENTER edge is the frame that commits
+  -- the chain, and the EXIT edge is the frame that writes the real shape back.
   fullscreen_edges(result)
+  if st.fullscreen_committed and opts.commit_fullscreen ~= false then
+    -- H-2: while COMMITTED every pool box holds IDENTITY_PARAMS, so the intersection of
+    -- the chain is exactly the viewport rect and the image fills it. The shape this frame
+    -- solved is deliberately NOT written - that is what removes the sliver of the real
+    -- world at both edges of the illusion (and costs writes, not spawns).
+    local cc, info = portal.commit_chain(opts.prefix or "PRJ_", opts, pool_needed)
+    if not cc then
+      local f = fail("commit", info)
+      f.point_names = names
+      copy_cross(f)
+      return f
+    end
+    result.committed_boxes = info.boxes
+  else
+    local ok, ae = portal.apply(result, opts)
+    if not ok then
+      local f = fail("apply", ae)
+      f.point_names = names
+      copy_cross(f)
+      return f
+    end
+  end
   return result
 end
 
@@ -820,13 +946,32 @@ end
 --   on_fullscreen_exit = function(result),
 --                                      ONCE when it stops covering the screen: the end of the
 --                                      illusion, the place to restore the real shape
+--   cover_enter  = 0.999,              the latch ENTERS when the projected aperture covers
+--                                      this fraction of the viewport AREA (result.cover_ratio)
+--   cover_exit   = 0.995,              and EXITS below this: TWO thresholds, so a measurement
+--                                      that jitters between them cannot flap the illusion on
+--                                      and off. main.solve's fills_screen boolean is not used
+--                                      for this, its tolerance is 1e-6, one hair, which is
+--                                      exactly what flaps (PLAN_CROSSING.md section H-1).
+--                                      cover_exit must stay below cover_enter.
+--   commit_fullscreen = true,          while the latch is CLOSED every pool box is written
+--                                      with IDENTITY_PARAMS (portal.commit_chain), so the
+--                                      chain's intersection is exactly the viewport rect, the
+--                                      image fills it, and no sliver of the real world is
+--                                      possible at either edge: the chain is BINARY, full
+--                                      cover or the actual shape. The shape the frame solved
+--                                      is NOT written; the cost is writes, not spawns
+--                                      (PLAN_CROSSING.md section H-2). false keeps the solved
+--                                      shape on the boxes and the latch only decides the
+--                                      callbacks and the fields.
 -- }
 -- Returns the main.solve result with added point_names and pool_size, plus the crossing
 -- fields (plane_distance, camera_on_plane, crossed_plane = the raw sign change, plane_step,
 -- cross_candidate (the geometry said yes before the state filtered it), cross_fired,
--- cross_mode, cross_suppressed = why a candidate was filtered out, cross_storm)
--- and the fullscreen edges (fullscreen_enter / fullscreen_exit); hidden/behind when the chain
--- was hidden; on error the failing result with point_names kept. A game-function error is
+-- cross_mode, cross_suppressed = why a candidate was filtered out, cross_storm) and the
+-- fullscreen fields (cover_ratio, fullscreen_enter / fullscreen_exit edges, fullscreen_committed,
+-- committed_boxes = the boxes held at identity this frame, commit_error); hidden/behind when the
+-- chain was hidden; on error the failing result with point_names kept. A game-function error is
 -- returned as code "engine_error" with the original message, so a broken prop never stops
 -- the caller's frame.
 function portal.update(opts)
