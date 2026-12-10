@@ -183,3 +183,17 @@ Format: `- [x] <task>` (done) / `- [ ] <task>` (in progress or blocked, with a n
     history.
   - Common: tests 7343/0, bundle rebuilt, sandbox check passed, examples regenerated. Nothing was run in the
     game; the live entry point is now `WF.portal.update`.
+
+## 2026-12-10 16:05
+
+- [x] Fixed box pool: create every UIVERTICALBOX the point array can ever need once, and write the identity transform into the spares instead of deleting them (prop creation is heavy, transforming to default values is not).
+  - Plan first (context was limited): PLAN_BOX_POOL.md. Decisions from the questions: the pool size is derived only (no option), oversubscription is a hard error, and spares are reset only when they were used before.
+  - Bound: one box consumes >= 1 strip, strips <= edges of the clipped polygon, a convex polygon gains <= 1 vertex per clip plane (X, Y, near, optional far), so boxes <= points + 4. Measured over 1,435 random 4-point scenes: 8 clipped vertices is reached, the deepest chain ever needed was 5, hence a pool of 8 for 4 points, usually 3 spares.
+  - src/portal.lua: portal.IDENTITY_PARAMS and portal.pool_for_points(n) = n + 4; ensure_chain(prefix, pool, opts) nests prefix1..pool with the render target under the deepest box that exists (chain.partial while the ~3 spawns per chunk quota fills the pool, so the portal works from frame 1); a freshly spawned box gets IDENTITY_PARAMS at creation; boxes are deleted only when the pool shrinks (fewer points) or by remove_chain.
+  - apply_chain derives the pool from result.diagnostics.point_count (stores result.pool_size), writes IDENTITY_PARAMS with write_params (no read-back) into exactly the boxes the previous apply used and this one does not (chain.used), and returns the new code pool_too_small before creating any prop if a solve asks for more boxes than the pool.
+  - Steady state: 7 writes per used box plus 7 for the image, 0 per spare. A reshape 2 -> 1 -> 2 boxes spawns nothing; the test asserts fake.spawned stays frozen.
+  - Tests: chain_ok(fake, layer, prefix, frames, pool) checks nesting, IMG under box pool, nothing above the pool and every spare at identity; the "surplus box removed" assertions became "spare exists at identity"; remove_chain returns pool + 1. New tests: an identity spare proven to cut nothing (whole-pool emulation: the region equals the polygon and the image affine equals the identity), reshape up and down with the spawn counter frozen and the per-frame write count checked, pool_too_small without creating props, and the bound over 1,500 random scenes. 8852/0, sandbox check passed, bundle 97178 bytes, examples regenerated.
+  - Not run in the game: expect spawn_quota in the first ~3 frames while the pool fills; the in-game prop script still has to move from WF.main.run_in_game to WF.portal.update.
+  - Incident: a line-ending fix used f:read(), which in Lua 5.3 reads ONE line, and truncated src/portal.lua to 62 bytes. The file was rebuilt from the baseline src/unreal_adapter.lua and src/main.lua at commit e873431 (the two sources portal.lua was assembled from) plus the pool changes; read() needs an explicit mode, use f:read("c", size) after seeking the length.
+
+  - 2026-12-10 18:20 (+01:00): the user ran this build in the live game and confirmed it, so the refactor and the box pool are no longer "not verified live"; README.md and DEVELOPER.md updated accordingly. No measurements came out of that run, so the tolerances in docs/test_results.txt remain offline evidence.

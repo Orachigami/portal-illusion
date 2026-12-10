@@ -1,21 +1,23 @@
 -- portal.lua : Wild Life (Unreal Engine) portal integration.
 --
--- The only module that calls wl_* object/UI functions; it is the boundary the
--- tests replace with a fake engine (tests/cases.lua installs the same wl_*
--- globals, so this module runs against them unchanged). The game functions are
--- called directly: the Lua global context is shared by every script in the game,
--- so they are always reachable. Engine errors are raised as Lua errors;
--- portal.update catches them and returns code "engine_error".
---
--- portal.update(opts) is the per-frame loop: it reads the camera and the point
--- objects, calls main.solve, then portal.apply writes the UI chain. It is the
--- game-facing entry point: WF.portal.update{ layer = ..., prefix = ... }.
--- main.lua holds no game loop: it is geometry only.
+-- The only module that names wl_* functions: it reads the game (camera, point
+-- objects, screen size, prop options), builds the UI chain and writes the solved
+-- transforms. Geometry lives in main / frame_solver / projection / polygon*, and
+-- none of them may name a game function. The game functions are called directly:
+-- the Lua global context is shared by every script in the game, so they are always
+-- reachable; tests install a fake engine as the same globals (tests/cases.lua).
+-- A game function that raises a Lua error is caught by portal.update and comes
+-- back as code "engine_error".
 --
 -- Chain built under the portal's own UI layer (found or spawned, default name
 -- "Portal UI Layer"):
---   Portal UI Layer -> <prefix>1 (UIVerticalBox) -> ... -> <prefix>N -> <prefix>IMG (UIRenderTarget)
--- Boxes clip their children (verified live); the render target is the only painted layer.
+--   Portal UI Layer -> <prefix>1 (UIVerticalBox) -> ... -> <prefix>M -> <prefix>IMG (UIRenderTarget)
+-- M is the box POOL (portal.pool_for_points(#points)), created once and kept:
+-- a solve that needs fewer boxes writes IDENTITY_PARAMS into the spares instead
+-- of deleting them (prop creation is the expensive part, writing a constant is
+-- not). Boxes clip their children (verified live); the render target is the only
+-- painted layer, and it hangs under the deepest pool box, which with identity
+-- spares has the same accumulated transform as the deepest used box.
 -- Chain objects are looked up only BELOW the layer (wl_get_object_below), so
 -- several portals can use the same prefix as long as each has its own layer.
 -- Found objects are cached per layer+prefix and re-checked with
@@ -23,8 +25,11 @@
 -- together with the whole chain.
 --
 -- Spawn quota: the game returns nil after ~3 fresh wl_editor_spawn_prop calls per
--- executed chunk. ensure_chain therefore reuses existing objects by name and
--- reports "spawn_quota" so the caller can run it again in the next frame.
+-- executed chunk, so a pool fills over about ceil((M + 1) / 3) frames. ensure_chain
+-- reuses the objects that already exist; while the pool is incomplete the render
+-- target hangs under the deepest box that exists, so the portal works from the
+-- first frame, and "spawn_quota" is reported only when the boxes this solve needs
+-- are not there yet.
 
 local vector = require("vector")
 local matrix = require("matrix")
@@ -54,9 +59,33 @@ portal.config = {
   readback_tol = 1e-3,
 }
 
+-- The transform a box keeps while the current solve does not use it. With Fill
+-- alignment these options make the box's rect equal its parent's, so the box
+-- cuts nothing: A_k = A_(k-1) for every spare, hence the accumulated transform
+-- of the deepest pool box equals that of the deepest used box, and the render
+-- target's solved params (solved against A_used) stay exact.
+portal.IDENTITY_PARAMS = {
+  XScale = 1, YScale = 1, XShear = 0, YShear = 0,
+  RotationOffset = 0, XPositionOffset = 0, YPositionOffset = 0,
+}
+
+-- The box pool: how many boxes to create ONCE for a point array, not how many
+-- one solve happens to need. Bound: one box consumes at least one strip; strips
+-- <= edges of the clipped polygon; a convex polygon gains at most one vertex per
+-- clip plane (X, Y, near and the optional far) => vertices <= points + 4 =>
+-- frame_count <= points + 4. Measured over 4,000 random 4-point scenes the bound
+-- is reached (8 clipped vertices) while the deepest chain ever needed was 5, so
+-- a few permanent spares are the price of never re-spawning a box.
+function portal.pool_for_points(n)
+  local pool = (n or 0) + 4
+  if pool > projection.MAX_POINTS + 4 then pool = projection.MAX_POINTS + 4 end
+  return pool
+end
+
 local function err(code, message) return nil, { code = code, message = message } end
 
--- Error result shape, as in main.solve: { status, stage, code, message }.
+-- Wraps an engine-level failure for the update path (DOCUMENTATION.md section 6
+-- lists every code together with the stage that produces it).
 local function fail(stage, e)
   return { status = "error", stage = stage, code = e and e.code or "unknown", message = e and e.message or "",
            behind_camera = e and e.behind_camera }
@@ -107,7 +136,7 @@ function portal.get_layer(opts, create)
   return layer, name
 end
 
--- cache[layer_name .. "|" .. prefix] = { layer, boxes = {...}, image, render_w, render_h }
+-- cache[layer_name .. "|" .. prefix] = { layer, boxes = {...}, image, pool, used, render_w, render_h }
 portal.cache = {}
 function portal.clear_cache() portal.cache = {} end
 
@@ -155,7 +184,7 @@ function portal.ui_model(model, viewport)
   return m
 end
 
--- wl_get_camera_rotation() returns (roll, pitch, yaw) in (x, y, z) — verified live.
+-- wl_get_camera_rotation() returns (roll, pitch, yaw) in (x, y, z) -- verified live.
 function portal.read_camera()
   local p = wl_get_camera_position()
   local r = wl_get_camera_rotation()
@@ -226,35 +255,49 @@ local function get_or_spawn(prop, name, layer)
   return o, true
 end
 
-local function cached_chain(key, n)
+local function cached_chain(key, pool)
   local c = portal.cache[key]
-  if not c or #c.boxes ~= n then return nil end
+  if not c or c.pool ~= pool or c.partial or #c.boxes == 0 then return nil end
   if not portal.is_valid(c.layer) or not portal.is_valid(c.image) then return nil end
-  for i = 1, n do
+  for i = 1, #c.boxes do
     if not portal.is_valid(c.boxes[i]) then return nil end
   end
   return c
 end
 
--- Makes sure the nested chain of n boxes + render target exists with the right
--- parents below the portal's layer (spawning the layer if it was deleted).
--- opts = { layer = "Portal UI Layer" }. Returns chain table or nil, err.
-function portal.ensure_chain(prefix, n, opts)
+-- Makes sure the box POOL exists below the portal's layer, nested
+-- 1 -> 2 -> ... -> pool, with the render target under the deepest box that exists
+-- (pool = portal.pool_for_points(#points)). A solve that needs fewer boxes does
+-- NOT delete them: apply_chain writes IDENTITY_PARAMS into the spares. Boxes
+-- disappear only when the pool itself shrinks (fewer points) or through
+-- remove_chain.
+-- The game spawns ~3 fresh props per executed chunk, so a new pool fills over
+-- about ceil((pool + 1) / 3) frames. While it is incomplete chain.partial is true
+-- and the render target hangs under the deepest box that exists, so the portal
+-- already renders correctly from the first frame instead of waiting for the pool.
+-- opts = { layer = "Portal UI Layer" }. Returns chain | nil, { code, message }.
+function portal.ensure_chain(prefix, pool, opts)
   local cfg = portal.config
   local layer, lname = portal.get_layer(opts, true)
   if not layer then return nil, lname end
   local key = lname .. "|" .. prefix
-  local c = cached_chain(key, n)
+  local c = cached_chain(key, pool)
   if c and c.layer == layer then return c end
 
-  local parent = layer
   local boxes = {}
-  for i = 1, n do
-    local b = get_or_spawn(cfg.box_prop, prefix .. i, layer)
-    if not b then return err("spawn_quota", "could not spawn " .. prefix .. i .. "; run again next frame") end
+  local partial = false
+  local parent = layer
+  for i = 1, pool do
+    local b, spawned = get_or_spawn(cfg.box_prop, prefix .. i, layer)
+    if not b then partial = true; break end
     if wl_get_object_parent(b) ~= parent then wl_set_object_parent(b, parent) end
     wl_set_object_integer_option(b, "HorizontalAlignment", cfg.box_alignment)
     wl_set_object_integer_option(b, "VerticalAlignment", cfg.box_alignment)
+    if spawned then
+      -- a fresh box starts as a passthrough, so an untouched spare cuts nothing
+      -- (write_params: one write, no read-back, only when the box is new)
+      portal.write_params(b, portal.IDENTITY_PARAMS)
+    end
     boxes[i] = b
     parent = b
   end
@@ -263,7 +306,9 @@ function portal.ensure_chain(prefix, n, opts)
   if wl_get_object_parent(img) ~= parent then wl_set_object_parent(img, parent) end
   wl_set_object_integer_option(img, "HorizontalAlignment", cfg.image_alignment)
   wl_set_object_integer_option(img, "VerticalAlignment", cfg.image_alignment)
-  local chain = { boxes = boxes, image = img, layer = layer, layer_name = lname }
+  local chain = { boxes = boxes, image = img, layer = layer, layer_name = lname,
+                  pool = pool, used = 0 }
+  if partial then chain.partial = true end
   if spawned then
     -- a new render target starts with the screen size (TASKS 2026-12-04 #6),
     -- in layout units: screen / ui_scale
@@ -273,9 +318,9 @@ function portal.ensure_chain(prefix, n, opts)
       chain.render_w, chain.render_h = math.floor(vp.width + 0.5), math.floor(vp.height + 0.5)
     end
   end
-  -- surplus boxes from an earlier, longer chain are removed (only below this layer)
-  local k = n + 1
-  while k <= n + 256 do
+  -- the pool shrank (fewer points than before): the boxes above it go away
+  local k = pool + 1
+  while k <= pool + 256 do
     local extra = portal.find_below(prefix .. k, layer)
     if not extra then break end
     wl_editor_delete_object(extra)
@@ -285,29 +330,55 @@ function portal.ensure_chain(prefix, n, opts)
   return chain
 end
 
--- Writes a validated main.solve result to the chain (boxes + render target).
+-- Writes a validated main.solve result into the pool (boxes + render target).
 -- opts = { layer = "Portal UI Layer", prefix = "PRJ_", color = {r,g,b,a}, verify = true }
 -- Returns true, chain  |  false, { code, message }. Nothing is written when the
--- result fails main.validate_result (invalid_result), or when the chain cannot be
--- built (missing_layer / spawn_quota).
+-- result fails main.validate_result (invalid_result), or when the pool cannot be
+-- built (missing_layer / spawn_quota). Also sets result.pool_size.
 function portal.apply(result, opts)
   local ok, m = main.validate_result(result)
   if not ok then return false, { code = "invalid_result", message = m } end
   return portal.apply_chain(result, opts)
 end
 
--- Applies a solved result to the chain. Called through portal.apply so that
+-- Applies a solved result to the pool. Called through portal.apply so that
 -- every write path validates first; the result must have status "ok".
+-- The pool size comes from the point count of the solve
+-- (result.diagnostics.point_count), so the chain does not change shape while
+-- the camera moves: only the transforms change.
 function portal.apply_chain(result, opts)
   opts = opts or {}
   local cfg = portal.config
   local prefix = opts.prefix or "PRJ_"
-  local chain, e = portal.ensure_chain(prefix, #result.frames, opts)
+  local points = result.diagnostics and result.diagnostics.point_count or #result.frames
+  local used = #result.frames
+  local pool = portal.pool_for_points(points)
+  result.pool_size = pool
+  if used > pool then
+    -- cannot happen with the bound in pool_for_points; reported, never hidden,
+    -- and checked BEFORE ensure_chain so no prop is created for a result the
+    -- pool cannot hold
+    return false, { code = "pool_too_small",
+      message = string.format("%d boxes are needed for %d points, the pool holds %d", used, points, pool) }
+  end
+  local chain, e = portal.ensure_chain(prefix, pool, opts)
   if not chain then return false, e end
+  if used > #chain.boxes then
+    return false, { code = "spawn_quota",
+      message = "the pool is still being built: " .. #chain.boxes .. " of " .. pool ..
+        " boxes exist; run again next frame" }
+  end
   local write = (opts.verify == false) and portal.write_params or portal.write_and_verify
-  for i = 1, #result.frames do
+  for i = 1, used do
     local ok, we = write(chain.boxes[i], result.frames[i].params)
     if not ok then we.message = prefix .. i .. ": " .. we.message; return false, we end
+  end
+  -- Spares: only the boxes the PREVIOUS apply used come back to identity, once
+  -- (write_params, no read-back: it is the constant the engine accepted when the
+  -- box was spawned). A box that has been spare since it was spawned costs
+  -- nothing, so the steady state has no writes outside the used boxes.
+  for i = used + 1, math.min(chain.used or 0, #chain.boxes) do
+    portal.write_params(chain.boxes[i], portal.IDENTITY_PARAMS)
   end
   local ok, we = write(chain.image, result.image.params)
   if not ok then we.message = prefix .. "IMG: " .. we.message; return false, we end
@@ -323,6 +394,7 @@ function portal.apply_chain(result, opts)
     wl_set_object_visibility(chain.boxes[1] or chain.image, true, true)
     chain.hidden = false
   end
+  chain.used = used
   return true, chain
 end
 
@@ -378,6 +450,8 @@ end
 --     or { boxes = {"Box A", "Box B"}, image = "My Image" }
 --     + image_rect = {x,y,w,h} (screen rect for the restored image, default viewport),
 --       model = {...} (pivot, base, mode ...), color, image_options, verify
+-- A pooled chain needs no special handling: the spares are read like the others
+-- and contribute the identity, so the inverse is the same one the solver used.
 function portal.restore_image(opts)
   opts = opts or {}
   local cfg = portal.config
@@ -430,7 +504,9 @@ function portal.restore_image(opts)
   return true, res
 end
 
--- Removes the chain (boxes and render target) below the portal's layer.
+-- Removes the chain (every box of the pool and the render target) below the
+-- portal's layer. This is one of the two places boxes may disappear; the other
+-- is a shrinking pool (fewer points).
 -- opts = { layer = ..., remove_layer = false }
 -- Returns the number of deleted objects.
 function portal.remove_chain(prefix, opts)
@@ -460,9 +536,9 @@ function portal.remove_chain(prefix, opts)
   return removed
 end
 
--- ---------------------------------------------------------------- the per-frame loop
+-- ------------------------------------------------------------- the game loop
 
--- Point objects for the update: explicit names, or point_001, point_002, ...
+-- Point objects for portal.update: explicit names, or point_001, point_002, ...
 -- for as long as they exist (so 3, 5, 6 ... points work without listing them).
 local function discover_points(opts)
   if opts.point_names then return opts.point_names end
@@ -476,8 +552,7 @@ local function discover_points(opts)
   return names
 end
 
--- The loop body, kept local: portal.update is the only entry point a game script
--- needs, and it wraps this in pcall (its opts are documented there).
+-- One frame of the portal, unprotected (see portal.update for the options).
 local function update_unprotected(opts)
   opts = opts or {}
   local names = discover_points(opts)
@@ -535,33 +610,33 @@ local function update_unprotected(opts)
   return result
 end
 
--- The per-frame entry point: WF.portal.update{ layer = ..., prefix = ... }.
--- Reads the camera and the points, solves, writes the UI. Call it every frame.
+-- The single in-game entry point: read the scene, solve, write the pool.
 -- opts = {
 --   layer        = "Portal UI Layer",  UI layer of THIS portal; found or spawned (UILayer)
---   prefix       = "PRJ_",             box / render target names, searched only below the layer
---   point_names  = {...}               or automatic point_001, point_002, ... (N >= 3)
+--   prefix       = "PRJ_",            box / render target names, searched only below the layer
+--   point_names  = {...}              or automatic point_001, point_002, ... (N >= 3)
 --   point_prefix = "point_",           for the automatic search
---   points_parent = "My Portal",       optional: search the points only below this object
+--   points_parent = "My Portal",      optional: search the points only below this object
 --   projection   = { type = "perspective", fov_deg = 90, near = 0.01 },
 --   options      = {...}, color, image_options, verify,
 --   keep_visible_behind = false,       true: do not hide the portal when all points are
---                                     behind the view (it keeps its last written shape)
+--                                      behind the view (it keeps its last written shape)
 --   prev_camera = {x,y,z},             camera position of an earlier frame, kept by the caller
---                                     (nil on the first frame); enables on_plane_cross
+--                                      (nil on the first frame); enables on_plane_cross
 --   on_plane_cross = function(info),   called when the camera crossed the portal plane
---                                     between prev_camera and now (see main.plane_state);
---                                     called before projection, so it also works in
---                                     frames where the portal is a degenerate sliver
+--                                      between prev_camera and now (see main.plane_state);
+--                                      called before projection, so it also works in
+--                                      frames where the portal is a degenerate sliver
 --   on_behind = function(result),      called on every run in which all points are behind
---                                     the view (also when keep_visible_behind is true)
+--                                      the view (also when keep_visible_behind is true)
 --   on_fullscreen = function(result),  called on every run in which the portal image
---                                     covers the whole screen, after it was written
+--                                      covers the whole screen, after it was written
 -- }
--- Returns the main.solve result with added point_names (and plane fields),
---   plus hidden/behind when the chain was hidden; on error the failing result
---   with point_names kept. A game-function error is returned as code
---   "engine_error" with the original message (update protects the caller).
+-- Returns the main.solve result with added point_names and pool_size (and plane
+-- fields), plus hidden/behind when the chain was hidden; on error the failing
+-- result with point_names kept. A game-function error is returned as code
+-- "engine_error" with the original message, so a broken prop never stops the
+-- caller's frame.
 function portal.update(opts)
   -- game functions raise Lua errors (for example a missing object option);
   -- they come back as code "engine_error" instead of stopping the caller

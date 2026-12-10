@@ -11,7 +11,7 @@ nested, clipping UI Vertical Boxes. Each box shows one parallelogram. The
 deepest UI Render Target is visible only where all the boxes overlap.
 
 Status: the pre-refactor build renders correctly, tested live by the user with camera FOV 90; the
-2026-12-10 refactor (`WF.portal.update`, pure-Lua vectors) has not been run in the game again yet.
+2026-12-10 refactor (`WF.portal.update`, pure-Lua vectors) and the fixed box pool were run in the game by the user on 2026-12-10 18:20 (+01:00) and confirmed.
 
 ```
 src/vector.lua          2D/3D vectors, pure Lua everywhere (the engine vector math is not used), atan2
@@ -21,7 +21,7 @@ src/polygon.lua         normalize, convexity, half-planes, containment, border e
 src/projection.lua      camera basis, perspective/orthographic, clipping, divide, pixels
 src/parallelogram.lua   polygon -> strips -> paired parallelograms
 src/frame_solver.lua    parallelograms -> relative transforms -> 7 UI options
-src/portal.lua          the only module that calls wl_* functions: chain + the per-frame loop (portal.update)
+src/portal.lua          the only module that calls wl_* functions: box pool + the per-frame loop (portal.update)
 src/main.lua            geometry only: solve / reconstruct / restore_image / validate_result / plane_state
 tests/test_all.lua      automated tests (projection, geometry, transforms, portal chain on a fake engine)
 tests/cases.lua         deterministic random scenes, named scenes, fake engine
@@ -175,8 +175,8 @@ back, and stops on the first mismatch.
    This builds `Portal UI Layer → PRJ_1 … PRJ_N (UIVerticalBox) → PRJ_IMG (UIRenderTarget)`, writes and
    verifies the 7 options on each box. The default projection is `{ type = "perspective", fov_deg = 90, near = 0.01 }`.
    - **Points:** without `point_names`, the script uses `point_001`, `point_002`, … for as long as they exist.
-     Adding or deleting point objects changes the portal shape. The box chain grows or shrinks to match:
-     missing boxes are spawned, surplus ones deleted, existing ones reused.
+     Adding or deleting point objects changes the portal shape. The box pool is sized to the points: `points + 4` boxes exist, created once - the most any view of that many points can need:
+     the boxes this frame does not need (the spares) hold the identity transform: such a box fills its parent, so it cuts nothing, the render target stays under the deepest pool box, and an untouched spare costs no writes at all. Changing shape spawns and deletes nothing.
    - **UI layer:** found by name, or spawned as a `UILayer` with that name when it does not exist. The boxes and
      the render target are searched only **below** that layer (`wl_get_object_below`). If the layer is deleted,
      the next call spawns the layer and the whole chain again. Found objects are cached and re-checked with
@@ -236,9 +236,9 @@ Usage:
 
 - **Live:** the user tested the pre-refactor build in the game with camera FOV 90; the cut and the
   restored render target are correct. The 2026-12-10 refactor (`WF.portal.update`, pure-Lua vectors,
-  `WF.portal.*`) has not been executed in the game again yet.
-- **Offline**, LuaJIT 2.1 (see `docs/test_results.txt`):
-  - 7,343 checks pass by default.
+  `WF.portal.*`) and the fixed box pool were executed and confirmed by the user in the live game on 2026-12-10 18:20 (+01:00).
+- **Offline** (Lua 5.3, and LuaJIT 2.1; see `docs/test_results.txt`):
+  - 8,852 checks pass by default (the box pool tests added ~1,500).
   - Engine inputs are rounded to float32 (object positions, camera, UI scale, stored float options);
     all 9 named scenes still solve through `portal.update` (worst self-check 2.8e-5 px, worst error after
     the engine round trip 6.3e-5 px). The vector-backend mock is gone with the backend it tested.
@@ -247,17 +247,17 @@ Usage:
   - Camera 0.5–30 cm from the portal plane next to a corner, with 3 points behind it: the cut matches ray casting
     (0 % mismatch). With the old 10 cm near plane, the mismatch was up to 80 %.
   - N-point portals (3, 5, 6, 8, 12 points, random order and placement): exact, and they match ray casting.
-    The number of boxes grows slowly: a 12-gon needs at most 6.
+    The number of boxes grows slowly: a 12-gon needs at most 6, and the pool sized for 12 points is 16 boxes, of which a 4-point portal ever used 5 in 1,435 random scenes.
   - The 8-vertex scene recorded in a live session reproduces the recorded vertices to within 0.1 px.
   - Geometry: every frame contains the polygon, every edge is covered, the intersection equals the polygon.
     Pixel sampling found 0 missing and 0 extra pixels.
   - Transforms: compose/decompose round trip in all 4 modes, UMG order and pivot, relative chain exact
     (≤ 1e-6 px), absolute-as-local shown to be wrong, content layer back to identity, UI scale / pivot / base variants.
-  - `portal` on a fake engine: parents, options, read-back, surplus deletion, no writes for invalid results,
+  - `portal` on a fake engine: parents, options, read-back, the box pool (an identity spare proven to cut nothing, reshape up and down with the spawn counter frozen, no writes to spares in the steady state, `pool_too_small` reported without creating props), no writes for invalid results,
     spawn quota, layer re-created after deletion (with and without child deletion), two portals with the same
-    prefix, chain resized when points are added or removed, render size set when the render target is created.
+    prefix, the pool resized when points are added or removed (boxes above the pool deleted), render size set when the render target is created.
   - The bundle runs with the sandbox's missing functions removed (`tests/sandbox_check.lua`).
-- **Not verified live yet:** the 2026-12-10 refactor (`WF.portal.update` / `WF.portal.apply`, pure-Lua
+- **Live on 2026-12-10 18:20 (+01:00), confirmed by the user:** the 2026-12-10 refactor and the box pool (`WF.portal.update` / `WF.portal.apply`, identity spares instead of deleting boxes, pure-Lua
   vectors, no `wl_vector_*` calls any more), the direct game-function calls, and the changes of 2026-12-04
-  (near plane 0.01, N points, own UI layer, render size at creation). They only use game functions that are
-  already in use, plus `wl_get_object_below` and `wl_is_object_valid` from the documentation.
+  (near plane 0.01, N points, own UI layer, render size at creation) ran in the game, as did the
+  box pool with its identity spares, and the lookups it relies on: `wl_get_object_below` and `wl_is_object_valid`.

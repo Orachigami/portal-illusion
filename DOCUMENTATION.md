@@ -209,7 +209,17 @@ Deletes the boxes and the render target below the layer; the layer stays unless
 - **Spawn quota:** the game spawns about 3 new props per executed chunk. If the
   result code is `spawn_quota`, run the same call again in the next frame;
   existing objects are reused. A first run with many points may need a few
-  frames.
+  frames: a portal of N points creates N + 4 boxes plus the render target, so the
+  pool fills over about `ceil((N + 5) / 3)` frames (3 frames for 4 points). The
+  portal already works during those frames — the render target hangs under the
+  deepest box that exists.
+- **Box pool:** the boxes a point array can ever need are created once and never
+  deleted while the camera moves. A frame that needs fewer of them writes the
+  identity transform into the spares (a box with identity options under Fill
+  alignment fills its parent, so it cuts nothing); the render target stays under
+  the deepest pool box, whose accumulated transform equals the deepest used
+  box's. Steady-state cost is one write set per **used** box and none per spare.
+  Boxes disappear only when the point count shrinks or you call `remove_chain`.
 - **Near plane:** the default near plane is **0.01 cm**, not the renderer's
   10 cm. The portal is a UI cut-out, not geometry clipped by the renderer, so
   everything in front of the eye must be visible. With `near = 10` a camera a
@@ -253,8 +263,9 @@ frame 2 (relative): XScale=0.995901 YScale=1.014520 XShear=5.786391 YShear=5.786
 
 ![tilted_inside: a tilted quadrilateral, two frames](examples/tilted_inside.svg)
 
-The same call in the game: the boxes are reused between frames; only the option
-values change.
+The same call in the game: 4 points get a pool of 8 boxes, created once; this
+frame uses 2 of them and the other 6 hold the identity transform, so they cut
+nothing. Between frames only the option values of the used boxes change.
 
 ### Portal covering the whole screen (0 boxes)
 
@@ -459,6 +470,7 @@ Nothing is written to the UI for an invalid result.
 | `verification_failed` | verification | frame intersection ≠ reference polygon beyond 1e-3 px |
 | `missing_layer` | apply | UI layer not found and not created |
 | `spawn_quota` | apply | game refused a spawn; run the call again next frame |
+| `pool_too_small` | apply | the solve needs more boxes than the pool for its point count; impossible with the current bound (`boxes ≤ points + 4`), so please report it |
 | `readback_mismatch` | apply | the written option did not read back (tolerance 1e-3 relative) |
 | `engine_error` | engine | a `wl_*` function raised an error; the original message is kept |
 
@@ -471,8 +483,12 @@ Nothing is written to the UI for an invalid result.
   bundle. Engine errors now come back as `engine_error`, not "not found".
 - **The cut is a small triangle near a corner** — you passed `near = 10`; the
   portal is a UI cut-out, use `near = 0.01` (default).
-- **`spawn_quota` on the first frame** — expected; the chain rebuilds over a
-  few frames.
+- **`spawn_quota` on the first frames** — expected; the box pool (N + 4 boxes plus
+  the render target) fills over a few frames. Nothing is broken meanwhile: the
+  render target hangs under the deepest box that exists.
+- **A box in the chain seems to do nothing** — it is a pool spare holding the
+  identity transform, which passes its parent's rect through unchanged. That is
+  what keeps the chain from being rebuilt while the portal changes shape.
 - **The image is offset when scaled** — check the UI scale: `portal` reads
   `wl_get_ui_scale()`; a hand-built chain must use the same `root`/`base` model.
 - **Shear angles near 89°** — some matrices cannot be expressed with rotation 0;

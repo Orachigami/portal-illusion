@@ -15,7 +15,7 @@ src/polygon_clip.lua    Sutherland-Hodgman: homogeneous (clip space) and 2D half
 src/projection.lua      camera basis, perspective/orthographic, clipping, divide, pixels
 src/parallelogram.lua   polygon -> strips -> paired parallelograms
 src/frame_solver.lua    parallelograms -> relative transforms -> 7 UI options
-src/portal.lua          the only module that calls wl_*: chain + per-frame loop (portal.update)
+src/portal.lua          the only module that calls wl_*: box pool + per-frame loop (portal.update)
 src/main.lua            geometry only: solve / reconstruct / restore_image / validate / plane_state
 tools/build_bundle.lua  -> dist/game_bundle.lua (single chunk, no require needed)
 tools/make_examples.lua -> examples/*.svg + *.txt
@@ -255,14 +255,36 @@ Engine errors are Lua errors; `portal.update` catches them as `engine_error`.
   `write_and_verify(obj, params)` (read back, relative tolerance 1e-3),
   `set_render_size(obj, w, h)` (integer `RenderWidth`/`RenderHeight`),
   `style_image(img, opts)` (color + extra options, protected ones skipped).
-- Chain: `ensure_chain(prefix, n, opts)` — finds/creates `prefix1…prefixN` +
-  `prefixIMG` below the layer, parents them, sets Fill alignment, deletes
-  surplus boxes, caches per `layer|prefix` (validated with
-  `wl_is_object_valid`), spawns the layer when deleted, reports `spawn_quota`.
-  `apply_chain(result, opts)` — writes boxes + image (+ render size when
-  changed), shows the chain. `set_chain_visible(prefix, visible, opts)`,
-  `remove_chain(prefix, opts)` (returns the number deleted),
-  `restore_image(opts)` (hand-built chains), `clear_cache()`.
+- Constants: `IDENTITY_PARAMS` — `XScale = YScale = 1`, shears/offsets/rotation 0 —
+  the transform an unused box holds. Under Fill alignment such a box's rect equals
+  its parent's, so it cuts nothing: `A_k = A_(k-1)` for every spare, hence the deepest
+  pool box carries the same accumulated transform as the deepest used box and the
+  image params stay exact. `pool_for_points(n) = n + 4` — the box pool, derived from
+  the point array, never from one solve. Bound: one box consumes ≥ 1 strip, strips ≤
+  edges of the clipped polygon, and a convex polygon gains ≤ 1 vertex per clip plane
+  (X, Y, near, optional far) ⇒ vertices ≤ n + 4 ⇒ `frame_count ≤ n + 4`. Measured
+  over 4,000 random 4-point scenes: the bound is reached (8 clipped vertices) while
+  the deepest chain ever needed was 5, so permanent spares are the price.
+- Chain: `ensure_chain(prefix, pool, opts)` — finds/creates `prefix1…prefix<pool>` +
+  `prefixIMG` below the layer, nests `1 → 2 → … → pool → IMG`, sets Fill alignment,
+  writes `IDENTITY_PARAMS` into a box it just spawned (so an untouched spare is already
+  a passthrough), caches per `layer|prefix` (validated with `wl_is_object_valid`),
+  spawns the layer when deleted. Because the game spawns ~3 props per chunk the pool
+  fills over ~`ceil((pool + 1) / 3)` frames: `chain.partial` marks an incomplete pool
+  and `IMG` hangs under the deepest box that exists, so the portal works from frame 1.
+  Boxes are deleted only when the pool itself shrinks (fewer points) — never on a
+  shape change. `apply_chain(result, opts)` — pool from
+  `result.diagnostics.point_count` (also stored as `result.pool_size`), writes the
+  used boxes + image (+ render size when changed), then writes `IDENTITY_PARAMS` into
+  exactly those boxes the previous apply used and this one does not (`chain.used`
+  tracks it), with `write_params` — no read-back, since the value is the constant the
+  engine accepted at spawn. Steady state: 7 writes per used box + image, none per spare.
+  If a solve ever asks for more boxes than the pool it returns `pool_too_small`; the
+  check runs before `ensure_chain`, so no prop is created. Also
+  `set_chain_visible(prefix, visible, opts)`, `remove_chain(prefix, opts)` (deletes
+  the whole pool, returns the number deleted), `restore_image(opts)` (hand-built chains;
+  pool spares are read like any box and contribute the identity, so no special case),
+  `clear_cache()`.
 - Loop: `portal.apply(result, opts)` — `main.validate_result` first (nothing
   written when it fails: `invalid_result`), then `apply_chain`. `portal.update(opts)`
   is the per-frame entry point (`WF.portal.update{ layer = …, prefix = … }`):
@@ -302,9 +324,13 @@ the only `wl_*` calls in the library are the object/UI ones above.
 Facts verified live: `wl_get_camera_rotation` returns `(roll, pitch, yaw)` in
 `(x, y, z)`; alignment integers 0/1/2/3 = Left/Center/Right/Fill; boxes clip
 children; the game spawns ~3 new props per executed chunk.
-From documentation only (not verified live yet): `wl_get_object_below`,
-`wl_is_object_valid`, direct game-function calls, and the `WF.portal.*` surface
-as it stands after the 2026-12-10 refactor (no live run since the rename).
+Exercised and confirmed live by the user on 2026-12-10 18:20 (+01:00): the `WF.portal.*`
+surface as it stands after the 2026-12-10 refactor, the direct game-function calls,
+`wl_get_object_below` and `wl_is_object_valid` (the chain lookup and the cache
+re-validation), and the box pool — a fixed pool of `points + 4` boxes with identity
+spares where the shape needs fewer. What that run does not establish is accuracy:
+no numbers were recorded, so every tolerance quoted in `docs/test_results.txt`
+remains offline evidence.
 
 ## 7. Testing infrastructure
 
@@ -321,10 +347,13 @@ as it stands after the 2026-12-10 refactor (no live run since the rename).
   - `fake_engine()` — installs `wl_*` globals into `_G` emulating objects,
     parents, `wl_get_object_below`, deletion cascade, spawn quota, options
     (float/int/string/bool/color), visibility, screen 1920×1080, UI scale 1.
-    Tests run `portal` against it: parents, options, read-back, surplus
-    deletion, no writes on invalid results, spawn quota, layer recreation,
-    two portals with one prefix, chain resized on point add/remove, render
-    size at creation.
+    Tests run `portal` against it: parents, options, read-back, the box pool
+    (identity spares, no prop created on a reshape, no writes to spares in the
+    steady state), no writes on invalid results, spawn quota, layer recreation,
+    two portals with one prefix, pool resized on point add/remove, render
+    size at creation. The helper `chain_ok(fake, layer, prefix, frames, pool)`
+    checks the shape: nesting, `IMG` under box `pool`, no box above the pool, and
+    every spare holding `IDENTITY_PARAMS`.
   - `float32_engine()` — wraps the wl_* functions that carry numbers
     (`wl_get_object_position`, `wl_get_camera_position` / `wl_get_camera_rotation`,
     `wl_get_ui_scale`, and `wl_set/get_object_float_option`) so every engine
@@ -337,8 +366,14 @@ as it stands after the 2026-12-10 refactor (no live run since the rename).
   the polygon; pixel sampling: 0 missing, 0 extra pixels), transform
   round trips in all 4 modes, UMG order and pivot, relative chain exact
   (≤ 1e-6 px), absolute-as-local shown wrong, content layer back to identity,
-  UI scale/pivot/base variants, `portal` on the fake engine, and the named
-  scenes through `portal.update` with float32 engine inputs.
+  UI scale/pivot/base variants, `portal` on the fake engine, the box pool (a
+  fixed pool of `points + 4`, an identity spare proven to cut nothing —
+  the emulated chain still equals the polygon and the image affine still
+  equals the identity —, reshape up and down with the spawn counter frozen,
+  the write count per frame, and `pool_too_small` reported without creating
+  props), the named scenes through `portal.update` with float32 engine inputs,
+  and the bound `frame_count <= pool_for_points(#points)` over 1,500 random
+  scenes (worst observed: 5 boxes for 4 points).
 - `tests/sandbox_check.lua` runs `dist/game_bundle.lua` with the sandbox's
   missing functions removed, then all named scenes, `WF.portal.apply` on the fake engine,
   and the restore check (parent scale 2 → image scale 0.500).
@@ -383,6 +418,10 @@ bundle in the game once.
   half-plane inside is `nx·x + ny·y + c ≥ 0`.
 - Never write absolute transforms into a child box; only the relative
   `G_k`, recomposed from the decoded options.
+- Never delete a chain box because the current shape needs fewer of them: the
+  pool (`points + 4`) is created once and a spare receives `IDENTITY_PARAMS`.
+  Spawning is the expensive operation, a constant write is not; the only deletes
+  are a shrinking pool (fewer points) and `remove_chain`.
 - Hot loops (clipping, frame solving) use plain arithmetic, not vector calls.
 - Only `portal.lua` may name a `wl_*` function: it is the single engine seam, and
   the tests replace that one boundary with the fake engine. `main`, `vector` and

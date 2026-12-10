@@ -554,8 +554,10 @@ test("portal: applies chain with parents, options and read-back (fake engine)", 
       near(o.float.RotationOffset, res.frames[i].params.RotationOffset, 1e-12, "RotationOffset written")
     end
   end
+  local pool = portal.pool_for_points(res.diagnostics.point_count)
+  check(res.frame_count <= pool, "the solve fits its pool (" .. res.frame_count .. " of " .. pool .. " boxes)")
   local img = fake.objects["T_IMG"]
-  check(img and img.parent == fake.objects["T_" .. res.frame_count], "image under the deepest box")
+  check(img and img.parent == fake.objects["T_" .. pool], "image under the deepest pool box")
   -- engine emulation from the fake's stored options reproduces the polygon
   local params = {}
   for i = 1, res.frame_count do params[i] = fake.objects["T_" .. i].float end
@@ -563,11 +565,20 @@ test("portal: applies chain with parents, options and read-back (fake engine)", 
   local region = { { x = 0, y = 0 }, { x = VW, y = 0 }, { x = VW, y = VH }, { x = 0, y = VH } }
   for i = 1, #abs_list do region = polygon_clip.clip_halfplanes(region, polygon.halfplanes(frame_solver.rect_corners(abs_list[i], res.model.base))) end
   check(polygon.mutual_distance(polygon.normalize(region), res.polygon) < 1e-4, "stored options reproduce the polygon")
-  -- shorter chain removes surplus boxes
+  -- a shorter solve keeps every box: the spares come back to the identity transform
   local res2 = solve_case(cases.named_cases()[2])
   if res2.frame_count < res.frame_count then
     portal.apply(res2, { prefix = "T_" })
-    check(fake.objects["T_" .. (res2.frame_count + 1)] == nil, "surplus box removed")
+    for i = res2.frame_count + 1, pool do
+      local o = fake.objects["T_" .. i]
+      check(o ~= nil, "spare box " .. i .. " still exists")
+      if o then
+        for k = 1, #frame_solver.PARAM_NAMES do
+          local nm = frame_solver.PARAM_NAMES[k]
+          near(o.float[nm], portal.IDENTITY_PARAMS[nm], 1e-12, "spare " .. i .. "." .. nm)
+        end
+      end
+    end
   end
   -- invalid result is never written
   local before = fake.writes
@@ -1024,18 +1035,30 @@ local function fake_with_ngon(n, layer_parent)
   return fake
 end
 
-local function chain_ok(fake, layer_name, prefix, frames)
+-- The pool shape: boxes 1..pool nested under the layer, the image under box
+-- pool, nothing above the pool, and the spares (frames+1..pool) hold the identity
+-- transform, so they cut nothing.
+local function chain_ok(fake, layer_name, prefix, frames, pool)
   local layer = fake.objects[layer_name]
   if not layer then return false, "no layer" end
   local parent = layer
-  for i = 1, frames do
+  for i = 1, pool do
     local b = fake.api.wl_get_object_below(prefix .. i, layer)
     if not b or b.parent ~= parent then return false, "box " .. i end
     parent = b
   end
   local img = fake.api.wl_get_object_below(prefix .. "IMG", layer)
   if not img or img.parent ~= parent then return false, "image" end
-  if fake.api.wl_get_object_below(prefix .. (frames + 1), layer) then return false, "surplus box" end
+  if fake.api.wl_get_object_below(prefix .. (pool + 1), layer) then return false, "box above the pool" end
+  for i = frames + 1, pool do
+    local o = fake.api.wl_get_object_below(prefix .. i, layer)
+    for k = 1, #frame_solver.PARAM_NAMES do
+      local nm = frame_solver.PARAM_NAMES[k]
+      if not (o.float and o.float[nm] == portal.IDENTITY_PARAMS[nm]) then
+        return false, "spare " .. i .. "." .. nm
+      end
+    end
+  end
   return true
 end
 
@@ -1045,13 +1068,13 @@ test("task 2: portal.update finds point_001..point_00N and resizes the chain", f
   local r = portal.update({})
   check(r.status == "ok", "8 points solved: " .. tostring(r.code) .. " " .. tostring(r.message))
   check(#r.point_names == 8, "8 points discovered")
-  check(chain_ok(fake, "Portal UI Layer", "PRJ_", r.frame_count), "chain built for 8 points")
+  check(chain_ok(fake, "Portal UI Layer", "PRJ_", r.frame_count, r.pool_size), "chain built for 8 points")
   local frames8, spawned8 = r.frame_count, fake.spawned
   -- remove points 4..8: a triangle is left
   for k = 4, 8 do fake.api.wl_editor_delete_object(fake.objects[string.format("point_%03d", k)]) end
   local r3 = portal.update({})
   check(r3.status == "ok" and #r3.point_names == 3, "triangle solved")
-  check(chain_ok(fake, "Portal UI Layer", "PRJ_", r3.frame_count), "chain shrunk to " .. r3.frame_count .. " boxes")
+  check(chain_ok(fake, "Portal UI Layer", "PRJ_", r3.frame_count, r3.pool_size), "chain shrunk to " .. r3.frame_count .. " boxes")
   check(r3.frame_count <= frames8, "fewer or equal boxes for the triangle")
   check(fake.spawned == spawned8, "objects reused, nothing spawned")
   -- 2 points: clear error
@@ -1059,6 +1082,103 @@ test("task 2: portal.update finds point_001..point_00N and resizes the chain", f
   local r2 = portal.update({})
   check(r2.status == "error" and r2.code == "invalid_points", "2 points rejected")
   cases.uninstall()
+end)
+
+-- ======================================================== box pool
+
+local function points_of(name)
+  for _, c in ipairs(cases.named_cases()) do
+    if c.name == name then return c.points end
+  end
+  return nil
+end
+
+-- an identity box for the emulation tables (must match portal.IDENTITY_PARAMS)
+local function identity()
+  local p = {}
+  for k = 1, #frame_solver.PARAM_NAMES do
+    p[frame_solver.PARAM_NAMES[k]] = portal.IDENTITY_PARAMS[frame_solver.PARAM_NAMES[k]]
+  end
+  return p
+end
+
+test("pool: one fixed pool; spares are identity and cut nothing; reshaping costs no props", function()
+  local p2, p1 = points_of("tilted_inside"), points_of("diamond_8")   -- 2 boxes, then 1 box
+  local fake = fake_with_points({ point_001 = p2[1], point_002 = p2[2], point_003 = p2[3], point_004 = p2[4] })
+  local props0 = fake.spawned
+  local r1 = portal.update({ projection = { type = "perspective", fov_deg = 90, near = 1 } })
+  check(r1.status == "ok", "first solve: " .. tostring(r1.code) .. " " .. tostring(r1.message))
+  local pool = portal.pool_for_points(4)
+  check(r1.pool_size == pool, "the result announces the pool (" .. tostring(r1.pool_size) .. ")")
+  check(r1.frame_count == 2, "this scene uses two of the pool boxes (" .. r1.frame_count .. ")")
+  check(fake.spawned - props0 == pool + 2, "layer + pool boxes + render target created once (" .. (fake.spawned - props0) .. " props)")
+  check(chain_ok(fake, "Portal UI Layer", "PRJ_", r1.frame_count, pool), "pool chain shape: nesting, image under box " .. pool)
+  -- emulate the WHOLE pool chain: the used boxes carry the solved transforms, the
+  -- spares the identity; the visible region must still be the polygon, and the
+  -- image must land exactly where it would without any parent.
+  local params = {}
+  for i = 1, pool do params[i] = (i <= r1.frame_count) and fake.objects["PRJ_" .. i].float or identity() end
+  local abs_list = frame_solver.chain_absolute(params, r1.model)
+  local region = { { x = 0, y = 0 }, { x = VW, y = 0 }, { x = VW, y = VH }, { x = 0, y = VH } }
+  for i = 1, #abs_list do
+    region = polygon_clip.clip_halfplanes(region, polygon.halfplanes(frame_solver.rect_corners(abs_list[i], r1.model.base)))
+  end
+  check(polygon.mutual_distance(polygon.normalize(region), r1.polygon) < 1e-4, "the pool chain still cuts the polygon")
+  check(matrix.affine_max_diff(image_abs(params, r1.image.params, r1.model), matrix.affine_identity()) < 1e-6,
+    "the image renders at its own place through the whole pool")
+  -- reshape 2 -> 1: same props, box 2 back to identity, deeper spares untouched
+  local spawned_before = fake.spawned
+  for k = 1, 4 do fake.objects[string.format("point_%03d", k)].pos = p1[k] end
+  local r2 = portal.update({ projection = { type = "perspective", fov_deg = 90, near = 1 } })
+  check(r2.status == "ok" and r2.frame_count == 1, "reshape to one box: " .. tostring(r2.code))
+  check(fake.spawned == spawned_before, "the reshape created no prop")
+  near(fake.objects["PRJ_2"].float.XScale, portal.IDENTITY_PARAMS.XScale, 1e-12, "box 2 reset to identity")
+  near(fake.objects["PRJ_2"].float.RotationOffset, 0, 1e-12, "box 2 rotation reset")
+  near(fake.objects["PRJ_3"].float.XScale, 1, 1e-12, "spare box 3 was never used, left as spawned")
+  check(chain_ok(fake, "Portal UI Layer", "PRJ_", 1, pool), "pool chain shape after the reshape")
+  -- steady state: the same solve again writes only the used box and the image
+  local w = fake.writes
+  portal.update({ projection = { type = "perspective", fov_deg = 90, near = 1 } })
+  check(fake.writes - w == 7 * (1 + 1), "steady state: 7 writes per used box + image, spares cost nothing (" .. (fake.writes - w) .. ")")
+  -- reshape back up reuses the very same box
+  for k = 1, 4 do fake.objects[string.format("point_%03d", k)].pos = p2[k] end
+  local r3 = portal.update({ projection = { type = "perspective", fov_deg = 90, near = 1 } })
+  check(r3.status == "ok" and r3.frame_count == 2, "back to two boxes")
+  check(fake.spawned == spawned_before, "still nothing new spawned")
+  cases.uninstall()
+end)
+
+test("pool: pool_too_small is reported, and no prop is created for it", function()
+  local fake = cases.fake_engine()
+  local res = solve_case(cases.named_cases()[1])
+  local many = {}
+  for k, v in pairs(res) do many[k] = v end
+  local n = portal.pool_for_points(res.diagnostics.point_count) + 2
+  many.frames = {}
+  for i = 1, n do many.frames[i] = { params = P({ XScale = 1, YScale = 1 }) } end
+  local before = fake.spawned
+  local ok, e = portal.apply(many, { prefix = "E_" })
+  check(not ok and e.code == "pool_too_small", "reported as pool_too_small: " .. tostring(e and e.code))
+  check(fake.spawned == before, "nothing was created for an impossible result")
+  cases.uninstall()
+end)
+
+test("pool: the bound points + 4 is never exceeded", function()
+  local r = cases.rng(4242)
+  local solved, worst = 0, 0
+  for i = 1, 1500 do
+    local c = cases.random_case(r)
+    local res = main.solve({ points = c.points, camera = c.camera, projection = c.projection,
+      viewport = { width = VW, height = VH } })
+    if res.status == "ok" then
+      solved = solved + 1
+      check(res.frame_count <= portal.pool_for_points(res.diagnostics.point_count),
+        "frame_count " .. res.frame_count .. " over the pool for " .. res.diagnostics.point_count .. " points")
+      if res.frame_count > worst then worst = res.frame_count end
+    end
+  end
+  print(string.format("    (box pool: %d random scenes, worst frame_count %d, pool for 4 points %d)",
+    solved, worst, portal.pool_for_points(4)))
 end)
 
 test("task 3: deleted portal layer is spawned again with the whole chain", function()
@@ -1075,7 +1195,7 @@ test("task 3: deleted portal layer is spawned again with the whole chain", funct
     check(r2.status == "ok", "run after the layer was deleted (cascade " .. tostring(cascade) .. ")")
     local layer2 = fake.objects["Portal UI Layer"]
     check(layer2 and layer2 ~= layer1 and not layer2.deleted, "new layer")
-    check(chain_ok(fake, "Portal UI Layer", "PRJ_", r2.frame_count), "whole chain rebuilt under the new layer")
+    check(chain_ok(fake, "Portal UI Layer", "PRJ_", r2.frame_count, r2.pool_size), "whole chain rebuilt under the new layer")
   end
   cases.uninstall()
 end)
@@ -1101,16 +1221,16 @@ test("task 3: two portals with their own layers and the same prefix", function()
   local rb = portal.update({ layer = "Portal B", points_parent = "Portal B points" })
   check(ra.status == "ok" and rb.status == "ok", "both portals solved")
   check(#ra.point_names == 4 and #rb.point_names == 6, "each portal found its own points (4 and 6) below its parent")
-  check(chain_ok(fake, "Portal A", "PRJ_", ra.frame_count), "portal A chain below its layer")
-  check(chain_ok(fake, "Portal B", "PRJ_", rb.frame_count), "portal B chain below its layer")
+  check(chain_ok(fake, "Portal A", "PRJ_", ra.frame_count, ra.pool_size), "portal A chain below its layer")
+  check(chain_ok(fake, "Portal B", "PRJ_", rb.frame_count, rb.pool_size), "portal B chain below its layer")
   local a1 = fake.api.wl_get_object_below("PRJ_1", fake.objects["Portal A"])
   local b1 = fake.api.wl_get_object_below("PRJ_1", fake.objects["Portal B"])
   check(a1 ~= b1, "same names, different objects")
   -- hiding one portal does not hide the other
   portal.set_chain_visible("PRJ_", false, { layer = "Portal A" })
   check(a1.visible == false and b1.visible ~= false, "hide is per layer")
-  check(portal.remove_chain("PRJ_", { layer = "Portal A" }) == ra.frame_count + 1, "remove only portal A")
-  check(chain_ok(fake, "Portal B", "PRJ_", rb.frame_count), "portal B untouched")
+  check(portal.remove_chain("PRJ_", { layer = "Portal A" }) == ra.pool_size + 1, "remove only portal A (pool + image)")
+  check(chain_ok(fake, "Portal B", "PRJ_", rb.frame_count, rb.pool_size), "portal B untouched")
   cases.uninstall()
 end)
 
