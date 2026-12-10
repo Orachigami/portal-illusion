@@ -253,6 +253,10 @@ function frame_solver.chain_absolute(params_list, model)
 end
 
 -- Main entry. parallelograms -> { frames = {...}, image = {...}, max_corner_error }
+-- Params: parallelograms = parallelogram.decompose result; model = make_model result.
+-- Returns frames = { { params (7 options), local_transform, absolute, target,
+--                      corner_error } }, image (same shape + width, height),
+--         max_corner_error   |   nil, { code, message }.
 function frame_solver.solve(parallelograms, model)
   model = model or frame_solver.make_model()
   local frames = {}
@@ -320,6 +324,8 @@ end
 
 -- Same, starting from the options of the parent boxes (outermost first), e.g.
 -- read back from the game for a hierarchy built by hand.
+-- Missing option values take their defaults (XScale/YScale = 1, others 0).
+-- Returns the same table as restore_image_from_absolute, or nil, { code, message }.
 function frame_solver.restore_image(parent_params_list, model)
   model = model or frame_solver.make_model()
   local list = {}

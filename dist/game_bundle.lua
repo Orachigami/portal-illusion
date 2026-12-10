@@ -2012,6 +2012,32 @@ local main = {}
 
 main.VERIFY_TOL = 1e-3 -- px, frame intersection vs reference polygon
 main.FULLSCREEN_TOL = 1e-6 -- relative area, rounding allowance for "fills the screen"
+main.PLANE_EPS = 1e-3      -- dead zone around the portal plane, relative to the portal size
+
+-- Camera position vs the plane of the portal. No state is kept: the caller
+-- passes the previous camera position (prev_pos, may be nil).
+--   distance       signed distance camera -> plane (sign is arbitrary but the same
+--                  for prev and now, so only a change of sign means something)
+--   on_plane       |distance| < eps: no definite side this frame
+--   crossed        previous and current camera are on definite, opposite sides
+-- Returns nil if the points or the camera cannot give a plane.
+function main.plane_state(points, cam_pos, prev_pos)
+  local cp = cam_pos and vector.to3(cam_pos)
+  if not cp then return nil end
+  local ordered, info = projection.validate_points(points)
+  if not ordered then return nil end
+  local n, c = info.normal, info.centroid
+  local eps = main.PLANE_EPS * info.size
+  local d = vector.dot3(vector.sub3(cp, c), n)
+  local st = { distance = d, eps = eps, on_plane = math.abs(d) < eps, crossed = false }
+  local pp = prev_pos and vector.to3(prev_pos)
+  if pp then
+    local dp = vector.dot3(vector.sub3(pp, c), n)
+    st.prev_distance = dp
+    st.crossed = (dp <= -eps and d >= eps) or (dp >= eps and d <= -eps)
+  end
+  return st
+end
 
 local function fail(stage, e)
   return { status = "error", stage = stage, code = e and e.code or "unknown", message = e and e.message or "",
@@ -2180,6 +2206,14 @@ end
 --   options      = {...}, color, image_options, verify,
 --   keep_visible_behind = false,       true: do not hide the portal when all points are
 --                                      behind the view (it keeps its last written shape)
+--   prev_camera = {x,y,z},             camera position of an earlier frame, kept by the caller
+--                                      (nil on the first frame); enables on_plane_cross
+--   on_plane_cross = function(info),   called when the camera crossed the portal plane
+--                                      between prev_camera and now (see main.plane_state);
+--                                      called before projection, so it also works in
+--                                      frames where the portal is a degenerate sliver
+--   on_behind = function(result),      called on every run in which all points are behind
+--                                      the view (also when keep_visible_behind is true)
 --   on_fullscreen = function(result),  called on every run in which the portal image
 --                                      covers the whole screen, after it was written
 -- }
@@ -2208,20 +2242,33 @@ function main.run_in_game_unprotected(opts)
   local options = {}
   for k, v in pairs(opts.options or {}) do options[k] = v end
   options.model = adapter.ui_model(options.model, viewport)
+  local camera = adapter.read_camera()
+  local plane = main.plane_state(points, camera and camera.position, opts.prev_camera)
+  if plane and plane.crossed and opts.on_plane_cross then
+    opts.on_plane_cross(plane)
+  end
   local input = {
     points = points,
-    camera = adapter.read_camera(),
+    camera = camera,
     projection = opts.projection or { type = "perspective", fov_deg = 90, near = projection.DEFAULT_NEAR },
     viewport = viewport,
     options = options,
   }
   local result = main.solve(input)
   result.point_names = names
+  if plane then
+    result.plane_distance = plane.distance
+    result.camera_on_plane = plane.on_plane
+    result.crossed_plane = plane.crossed
+  end
   if result.status ~= "ok" then
     -- all points behind the view: hide the chain instead of leaving a stale picture
-    if result.code == "not_visible" and result.behind_camera == #points
-      and not opts.keep_visible_behind then
-      result.hidden = adapter.set_chain_visible(opts.prefix or "PRJ_", false, opts)
+    if result.code == "not_visible" and result.behind_camera == #points then
+      result.behind = true
+      if not opts.keep_visible_behind then
+        result.hidden = adapter.set_chain_visible(opts.prefix or "PRJ_", false, opts)
+      end
+      if opts.on_behind then opts.on_behind(result) end
     end
     return result
   end
@@ -2229,6 +2276,7 @@ function main.run_in_game_unprotected(opts)
   if not ok then
     local f = fail("apply", ae)
     f.point_names = names
+    if plane then f.plane_distance, f.camera_on_plane, f.crossed_plane = plane.distance, plane.on_plane, plane.crossed end
     return f
   end
   if result.fills_screen and opts.on_fullscreen then opts.on_fullscreen(result) end

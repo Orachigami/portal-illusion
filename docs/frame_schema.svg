@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 470" width="960" height="470" font-family="sans-serif">
+  <rect x="0" y="0" width="960" height="470" fill="#fafafa"/>
+  <text x="40" y="40" font-size="24">How a frame is built: 3D frame → strips → parallelograms</text>
+
+  <!-- ===== panel A: 3D frame seen by the camera ===== -->
+  <rect x="40" y="60" width="280" height="300" fill="#ffffff" stroke="#222222" stroke-width="3"/>
+  <text x="180" y="84" font-size="14" fill="#333333">3D frame</text>
+  <!-- camera body + lens pointing right -->
+  <rect x="45" y="192" width="22" height="16" fill="#444444"/>
+  <polygon points="67,196 78,200 67,204" fill="#444444"/>
+  <text x="48" y="232" font-size="13" fill="#444444">camera</text>
+  <!-- rays from the lens to the four corners -->
+  <line x1="78" y1="200" x2="200" y2="110" stroke="#999999" stroke-width="1.5"/>
+  <line x1="78" y1="200" x2="300" y2="150" stroke="#999999" stroke-width="1.5"/>
+  <line x1="78" y1="200" x2="300" y2="270" stroke="#999999" stroke-width="1.5"/>
+  <line x1="78" y1="200" x2="200" y2="300" stroke="#999999" stroke-width="1.5"/>
+  <text x="100" y="140" font-size="13" fill="#666666">rays</text>
+  <!-- the flat portal frame, foreshortened away from the camera -->
+  <polygon points="200,110 300,150 300,270 200,300" fill="#e45756" fill-opacity="0.12" stroke="#cc0000" stroke-width="3"/>
+  <text x="186" y="104" font-size="13" fill="#cc0000">1</text>
+  <text x="303" y="146" font-size="13" fill="#cc0000">2</text>
+  <text x="303" y="266" font-size="13" fill="#cc0000">3</text>
+  <text x="184" y="312" font-size="13" fill="#cc0000">4</text>
+
+  <!-- ===== panel B: screen projection + the two strips ===== -->
+  <rect x="360" y="60" width="280" height="300" fill="#ffffff" stroke="#222222" stroke-width="3"/>
+  <text x="430" y="84" font-size="14" fill="#333333">screen projection</text>
+  <!-- strip 1: band between the two parallel horizontal edges -->
+  <rect x="360" y="120" width="280" height="180" fill="#1f77b4" fill-opacity="0.16"/>
+  <line x1="360" y1="120" x2="640" y2="120" stroke="#1f77b4" stroke-width="4"/>
+  <line x1="360" y1="300" x2="640" y2="300" stroke="#1f77b4" stroke-width="4"/>
+  <!-- strip 2: band between the two parallel vertical edges -->
+  <rect x="420" y="60" width="180" height="300" fill="#2ca02c" fill-opacity="0.16"/>
+  <line x1="420" y1="60" x2="420" y2="360" stroke="#2ca02c" stroke-width="4"/>
+  <line x1="600" y1="60" x2="600" y2="360" stroke="#2ca02c" stroke-width="4"/>
+  <text x="425" y="112" font-size="12" fill="#1f77b4">strip 1: tight on top + bottom edges</text>
+  <text x="432" y="100" font-size="12" fill="#2ca02c">strip 2: tight on left + right edges</text>
+  <!-- the intersection of the strips = the projected polygon -->
+  <rect x="420" y="120" width="180" height="180" fill="#e45756" fill-opacity="0.35" stroke="#cc0000" stroke-width="3"/>
+  <text x="432" y="215" font-size="13" fill="#9467bd">box 1: intersection of</text>
+  <text x="432" y="232" font-size="13" fill="#9467bd">the strips = the polygon</text>
+
+  <!-- ===== panel C: two nested boxes; the parts outside the screen are cut ===== -->
+  <!-- white background, then the boxes, so the boxes show through -->
+  <rect x="680" y="60" width="260" height="300" fill="#ffffff" stroke="none"/>
+  <!-- boxes drawn first, semi-transparent, so the screen border reads on top -->
+  <polygon points="700,140 860,190 860,310 660,310" fill="#9467bd" fill-opacity="0.08" stroke="#9467bd" stroke-width="3" stroke-dasharray="14 8"/>
+  <polygon points="660,240 660,310 860,310 860,190" fill="#2ca02c" fill-opacity="0.08" stroke="#2ca02c" stroke-width="3" stroke-dasharray="14 8"/>
+  <!-- the screen frame, on top of the boxes: outside it nothing renders -->
+  <rect x="680" y="60" width="260" height="300" fill="none" stroke="#222222" stroke-width="3"/>
+  <text x="700" y="84" font-size="14" fill="#333333">two boxes (nested)</text>
+  <!-- the visible region = intersection of both boxes = the polygon -->
+  <polygon points="700,140 860,190 860,310 660,240" fill="#e45756" fill-opacity="0.35" stroke="#cc0000" stroke-width="3"/>
+  <text x="690" y="252" font-size="13" fill="#9467bd">box 1</text>
+  <text x="856" y="178" font-size="13" fill="#2ca02c">box 2</text>
+  <text x="735" y="215" font-size="13" fill="#cc0000">the intersection</text>
+  <text x="735" y="232" font-size="13" fill="#cc0000">is the polygon</text>
+  <text x="686" y="352" font-size="12">box parts outside the screen are cut by the border</text>
+
+  <!-- captions -->
+  <text x="40" y="388" font-size="14">1. The camera looks at the flat 3D frame (points 1–4); its projection on the screen is a quadrilateral.</text>
+  <text x="40" y="410" font-size="14">2. Every edge gets a strip: tight on the edge line, loose side at the farthest vertex + 4 px margin.</text>
+  <text x="40" y="432" font-size="14">3. Two non-parallel strips intersect in a parallelogram = one UI box; screen-border edges get no strip.</text>
+  <text x="40" y="454" font-size="14">4. Nested boxes show the intersection; every polygon edge is a side of some box, so it equals the polygon.</text>
+</svg>

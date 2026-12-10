@@ -1,0 +1,373 @@
+# Portal Frames — developer documentation
+
+For portal setup in the game and usage examples, see `DOCUMENTATION.md`.
+`README.md` holds the quick algorithm summary and the current test status.
+
+---
+
+## 1. Repository layout
+
+```
+src/vector.lua          2D/3D vectors; game wl_vector_* backend when present
+src/matrix.lua          4x4 matrices, 2D affine maps (mul, inverse, singular check)
+src/polygon.lua         normalize, convexity, half-planes, containment, border edges
+src/polygon_clip.lua    Sutherland-Hodgman: homogeneous (clip space) and 2D half-planes
+src/projection.lua      camera basis, perspective/orthographic, clipping, divide, pixels
+src/parallelogram.lua   polygon -> strips -> paired parallelograms
+src/frame_solver.lua    parallelograms -> relative transforms -> 7 UI options
+src/unreal_adapter.lua  the only module that calls wl_* object/UI functions
+src/main.lua            solve / reconstruct / apply / run_in_game
+tools/build_bundle.lua  -> dist/game_bundle.lua (single chunk, no require needed)
+tools/make_examples.lua -> examples/*.svg + *.txt
+tests/test_all.lua      automated tests
+tests/cases.lua         deterministic random scenes, named scenes, fake engine
+tests/sandbox_check.lua runs the bundle with the game sandbox's missing functions removed
+```
+
+Module dependency order (the bundle order):
+`vector → matrix → polygon_clip → polygon → projection → parallelogram →
+frame_solver → unreal_adapter → main`. Each module is a table returned at the
+end of the file; internal helpers are `local` functions.
+
+## 2. Build, run, test
+
+```bash
+lua tests/test_all.lua                # 7,323 checks by default
+SEEDS=5000 lua tests/test_all.lua     # more random scenes
+lua tools/build_bundle.lua            # -> dist/game_bundle.lua
+lua tests/sandbox_check.lua           # bundle under sandbox constraints
+lua tools/make_examples.lua           # -> examples/<case>.svg/.txt
+```
+
+Lua 5.3 and LuaJIT 2.1 both work (test results in `docs/test_results.txt`).
+
+**Sandbox constraints** — the game Lua lacks `require`, `load`, `dofile`, `io`,
+`setmetatable`, `table.concat`, `table.unpack`, `string.rep`, `math.atan2`.
+The code uses only the subset shared by Lua 5.1, LuaJIT and 5.3, plus
+`string.format`, `math.atan` (one argument), `table.sort`, `table.remove`.
+`vector.atan2` replaces `math.atan2`; the bundle supplies its own `require`.
+`tests/sandbox_check.lua` runs the bundle with the missing functions removed.
+
+**Float32:** the engine may compute vector math in single precision. All tests
+run against float32-rounded mocks of the game vector functions; the worst
+self-check is 5.5e-5 px, all named scenes solve.
+
+## 3. Pipeline (main.solve)
+
+```
+points + camera + projection + viewport
+  1 projection.project_polygon     world -> view -> clip -> Sutherland-Hodgman -> pixels
+  2 parallelogram.decompose        strips -> pairings -> parallelograms
+  3 frame_solver.solve             relative transforms -> 7 options per box + image
+  4 self-check: main.reconstruct   decode options, intersect with screen, compare
+```
+
+Key algorithm decisions (read the module headers for the full reasoning):
+
+- **Homogeneous clipping before division.** The polygon is clipped in clip
+  space against `−W≤X≤W`, `−W≤Y≤W`, `Z≥−W`, `Z≤W` (far, optional). New
+  vertices are interpolated in clip space, so points behind the camera never
+  divide by a negative W. The X/Y planes are the viewport borders: real
+  geometric clipping, not clamping.
+- **Near plane 0.01 cm by default** (`projection.DEFAULT_NEAR`). The portal is
+  a UI cut-out, not geometry clipped by the renderer, so everything in front of
+  the eye counts. With the UE default 10 cm, a camera a few cm from the portal
+  plane lost most of the cut (mismatch up to 80 % vs ray casting; with 0.01 —
+  0 %).
+- **Strips and pairing** (`parallelogram.lua`): one strip per edge direction
+  (tight side on the edge, loose side at the farthest vertex + margin), parallel
+  opposite edges make both sides tight, border edges are skipped. Two
+  non-parallel strips intersect in a parallelogram containing the polygon; the
+  intersection of all frames (and the screen) equals the polygon. Pairing
+  `"best"` is exhaustive for ≤ 12 strips (fewest frames, then widest smallest
+  angle ≥ `PAIR_MIN_SIN = 0.2`, ~11.5°); `"adjacent"` pairs in edge order.
+  Frame count: `ceil(strips/2) ≤ frames ≤ strips`.
+- **Relative transforms** (`frame_solver.lua`): `G_k = A_(k−1)⁻¹ ∘ A_k`, where
+  `A_(k−1)` is recomposed from the decoded options, so rounding does not
+  accumulate down the chain. The image gets `A_N⁻¹ ∘ target`.
+- **Self-check** (`main.solve` step 4): options are decoded with the forward
+  engine model (`main.reconstruct`), the frames are intersected with the
+  viewport, and the polygon must match within `VERIFY_TOL = 1e-3` px;
+  otherwise `status = "error"`.
+
+## 4. Widget transform model
+
+UMG `FWidgetTransform` order, about the render pivot `p = pivot · (w, h)`:
+
+```
+G(c) = base.xy + p + T + M·(c − p)
+M    = R(RotationOffset) · Sh(XShear, YShear) · S(XScale, YScale)
+S  = [[sx, 0], [0, sy]]
+Sh = [[1, tan XShear], [tan YShear, 1]]   degrees, |angle| ≤ max_shear_deg (89)
+R  = [[cos, −sin], [sin, cos]]            degrees, positive = clockwise on screen
+T  = (XPositionOffset, YPositionOffset)    in the PARENT's local units
+```
+
+- `A_k = root ∘ G_1 ∘ … ∘ G_k` (`root` = UI scale at scale 1 … ; the adapter
+  fills `root = scale(s, s)` and `base = viewport / s` from `wl_get_ui_scale()`).
+- Decomposing `M` into options (`model.mode`):
+  - `"auto"` (default): rotation 0 + both shears while both stay ≤
+    `auto_shear_deg = 60`; otherwise falls back to `"optimal"`. Pure
+    rotation+scale is tried first.
+  - `"optimal"`: rotation search minimizing the largest shear (720 samples +
+    golden-section refinement).
+  - `"rotation"`: QR decomposition, `YShear = 0`.
+  - `"shear"`: rotation always 0; can fail for some matrices.
+- Limits checked by `check_params`: `scale_min = 1e-4`, `scale_max = 1e4`,
+  `max_shear_deg = 89`. On 200 random scenes the options stayed in
+  |offset| ≤ 1305 px, scale ≤ 10.8, |shear| ≤ 59.3°.
+
+## 5. Module API reference
+
+### vector.lua
+
+- `vector.is_finite(n)` — number, not NaN/inf.
+- `vector.atan2(y, x)` — built on one-argument `math.atan`.
+- 2D: `v2, add2, sub2, scale2, dot2, cross2 (z of the 3D cross), len2, dist2,
+  lerp2, norm2, finite2, perp2`; 3D: `v3, add3, sub3, scale3, dot3, cross3,
+  len3, lerp3, norm3, finite3`. Zero vectors: `norm* → nil`.
+- `vector.to3(p)` — accepts `{x=,y=,z=}` or `{1,2,3}`; fresh table or nil.
+- `vector.fmt2(a)` — `"(x, y)"` with 3 decimals.
+- `vector.lua_impl` — the pure-Lua versions (mocks in tests).
+- `vector.GAME_FUNCTIONS` — the 10 `wl_vector_*` names.
+- `vector.use_game_functions(on)` — binds the engine functions when all exist
+  (2D vectors get `z = 0`; cross2 reads `.z`); returns whether the game
+  backend is in use. Called at load: `vector.using_game_functions` tells the
+  mode.
+
+### matrix.lua
+
+- `mat4`: row-major 16 numbers, `mat4_mul`, `mat4_apply(m, {x,y,z,w})`,
+  `mat4_identity`, `mat4_is_finite`.
+- `affine2` = `{m11, m12, m21, m22, tx, ty}`; `affine_mul(A, B) = A ∘ B`;
+  `affine_inverse` → inverse or `nil, "singular_matrix"` (singularity relative
+  to entry size, `SINGULAR_EPS = 1e-12`); `affine_apply`,
+  `affine_apply_linear` (directions only), `affine_det`, `affine_translation`,
+  `affine_scale`, `affine_is_finite`, `affine_max_diff`, `affine_fmt`.
+
+### polygon.lua (2D screen pixels, positive = clockwise on screen)
+
+- `signed_area`, `area`, `bbox`, `copy`, `reverse`, `is_finite`, `to_string`.
+- `normalize(poly, eps, min_area)` — merge duplicates, drop collinear, positive
+  orientation; `nil, "degenerate_polygon" | "invalid_numbers"`.
+- `is_convex(poly, eps)`, `halfplanes(poly)` (`{nx, ny, c, edge}`, inside
+  `nx·x + ny·y + c ≥ 0`, unit normals), `inside_distance(poly, p)` (signed px),
+  `contains(poly, p, tol)`, `max_outside(a, b)`, `mutual_distance(a, b)`
+  (symmetric, 0 when equal), `min_width(poly)`,
+  `border_edges(poly, w, h, eps)` (per-edge flags).
+
+### polygon_clip.lua
+
+- `view_volume_planes(with_far)` — the 5/6 clip planes, each
+  `{a, b, c, d, name}` with inside `a·x + b·y + c·z + d·w ≥ 0`.
+- `clip_homogeneous(poly, planes)` — Sutherland-Hodgman in clip space; new
+  vertices interpolated there; returns the clipped list (possibly empty).
+- `clip_halfplanes(poly, halfplanes)` — same for 2D half-planes.
+
+### projection.lua
+
+- Constants: `PLANARITY_TOL = 1e-3` (relative), `SNAP_EPS = 1e-7` px,
+  `MIN_WIDTH_PX = 0.25`, `DEFAULT_NEAR = 0.01`, `MAX_POINTS = 64`.
+- `camera_basis(camera)` — `{pos, f, r, u}` from `rotation = {pitch, yaw, roll}`
+  (degrees) or `forward` (+ `up`, default +Z); `nil, err` for invalid.
+- `to_view(basis, p)` — world → view (x right, y up, z = depth).
+- `build(proj, viewport)` — `P = {kind, vw, vh, kx, ky, near, far}`;
+  perspective `kx = 1/tan(fov/2)`, `ky = kx·vw/vh` or `1/tan(fov_y/2)`;
+  orthographic `kx = 2/width`, `ky = 2/height`, `W = 1`.
+- `to_clip(P, v)` — view → homogeneous clip.
+- `clip_to_screen(P, c)` — divide, NDC → pixels (origin top-left, y down),
+  snap within 1e-7 px of a border; checks `w ≥ near/2`.
+- `project_point(p, camera, proj, viewport)` — single point, `{x, y, depth}`.
+- `cyclic_order(points)` — cyclic order around the centroid (fixes bow-tie
+  input); returns `ordered, order, normal, centroid`.
+- `validate_points(points)` — N ∈ [3, 64], finite, distinct, coplanar, convex
+  (any input order); returns `ordered, info` (`order, normal, centroid, size,
+  count, planarity, is_rectangle, max_corner_cos`) or `nil, {code, message}`.
+- `project_polygon(points, camera, proj, viewport)` — the full pipeline:
+  `{polygon, clipped_vertex_count, behind_camera, active_planes, input,
+  projection}` or `nil, {code, message}`. Old names `validate_rect`,
+  `project_rect` are aliases.
+
+### parallelogram.lua
+
+- Constants: `DEFAULT_MARGIN = 4` px, `MIN_SIN = 0.02`, `PAIR_MIN_SIN = 0.2`,
+  `CONTAIN_TOL = 1e-3` px, `PARALLEL_EPS = 1e-13`.
+- `strips(poly, opts)` — strip list (tight on the edge; tight on the opposite
+  parallel edge when present; `opts.skip_border = {width, height}` drops
+  border edges).
+- `filler_strip(poly, s)` — perpendicular loose strip for an odd strip.
+- `pair(strips, mode)` — pairings `{a_index, b_index}` (`b_index = 0` =
+  filler); exhaustive ≤ 12 strips.
+- `from_strips(a, b, margin)` — parallelogram `{o, u, v, corners, strips,
+  edges, sin}`.
+- `corners(par)`, `halfplanes(par)`.
+- `decompose(poly, opts)` — `parallelograms, {strips, pairs}` or `nil, err`;
+  each parallelogram checked to contain the polygon within 1e-3 px.
+
+### frame_solver.lua
+
+- `PARAM_NAMES` — the 7 option names in write order.
+- `make_model(opts)` — `{width, height, base, image_base, image_rect, pivot,
+  root, mode, auto_shear_deg, max_shear_deg, scale_min, scale_max,
+  max_corner_error}` with defaults.
+- `compose_linear(params)` — the 2×2 linear part of the 7 options.
+- `params_from_local(G, model, base)` — affine → 7 options per `mode`;
+  checks finiteness, scale and shear ranges; `nil, {code, message}`.
+- `local_from_params(params, model, base)` — 7 options → affine (the forward
+  engine model).
+- `target_absolute(par, base)` — affine mapping the base rect onto a
+  parallelogram; `rect_corners(A, base)`.
+- `chain_absolute(params_list, model)` — forward chain emulation: list of
+  params → list of absolute affines.
+- `solve(parallelograms, model)` — `frames (params, local_transform, absolute,
+  target, corner_error), image, max_corner_error` or `nil, err`; per-frame
+  corner error checked against `max_corner_error = 1e-4` px.
+- `image_target(model)` — screen rect for the restored image (default full
+  viewport, `image_rect` otherwise).
+- `restore_image_from_absolute(A_parent, model)` — `G_img = A_parent⁻¹ ∘ target`.
+- `restore_image(parent_params_list, model)` — same, from the boxes' option
+  tables (outermost first; missing values default to 1/0).
+
+### unreal_adapter.lua
+
+The only module calling `wl_*` object/UI functions (vector.lua may use
+`wl_vector_*`). Game functions are globals; the game's Lua context is shared
+by every script. Engine errors are Lua errors; `main.run_in_game` catches them
+as `engine_error`.
+
+- `config` — `layer_name = "Portal UI Layer"`, `layer_prop = "UILayer"`,
+  `box_prop = "UIVerticalBox"`, `image_prop = "UIRenderTarget"`,
+  `box_alignment = image_alignment = 3` (Fill; 0 Left/Top, 1 Center,
+  2 Right/Bottom, verified live), `set_image_size = true`,
+  `protected_options = {ReferenceCamera, URL}` (never written),
+  `option_map` (solver name → prop option name), `readback_tol = 1e-3`.
+- Reading: `find(name)`, `find_below(name, parent)`, `is_valid(obj)`,
+  `find_point(name, opts)`, `get_layer(opts, create)`, `read_viewport()`,
+  `ui_scale()`, `root_transform()`, `layout_size()`,
+  `ui_model(model, viewport)` (fills `root`/`base` from the UI scale; a
+  caller-supplied `root` means the caller describes the layout),
+  `read_camera()`, `read_points(names, opts)`, `read_params(obj)`.
+- Writing: `write_params(obj, params)` (finiteness check first),
+  `write_and_verify(obj, params)` (read back, relative tolerance 1e-3),
+  `set_render_size(obj, w, h)` (integer `RenderWidth`/`RenderHeight`),
+  `style_image(img, opts)` (color + extra options, protected ones skipped).
+- Chain: `ensure_chain(prefix, n, opts)` — finds/creates `prefix1…prefixN` +
+  `prefixIMG` below the layer, parents them, sets Fill alignment, deletes
+  surplus boxes, caches per `layer|prefix` (validated with
+  `wl_is_object_valid`), spawns the layer when deleted, reports `spawn_quota`.
+  `apply_chain(result, opts)` — writes boxes + image (+ render size when
+  changed), shows the chain. `set_chain_visible(prefix, visible, opts)`,
+  `remove_chain(prefix, opts)` (returns the number deleted),
+  `restore_image(opts)` (hand-built chains), `clear_cache()`.
+
+### main.lua
+
+- `main.solve(input)` / `main.reconstruct(result)` / `main.apply(result,
+  adapter, opts)` / `main.restore_image(parent_params, opts)` /
+  `main.validate_result(result)` / `main.plane_state(points, cam_pos, prev_pos)` /
+  `main.run_in_game(opts)` — signatures, inputs and returns in the source
+  comments and in `DOCUMENTATION.md` § 4–5.
+- Tolerances: `VERIFY_TOL = 1e-3` px (self-check), `FULLSCREEN_TOL = 1e-6`
+  relative area (`fills_screen`), `PLANE_EPS = 1e-3` relative (`plane_state`).
+
+## 6. Game functions used
+
+Object/UI (adapter): `wl_get_object`, `wl_get_object_below`,
+`wl_is_object_valid`, `wl_editor_spawn_prop`, `wl_editor_delete_object`,
+`wl_get_object_parent`, `wl_set_object_parent`,
+`wl_get/set_object_float_option`, `wl_get/set_object_integer_option`,
+`wl_set_object_string_option`, `wl_set_object_bool_option`,
+`wl_set_object_color_option`, `wl_make_color`, `wl_set_object_visibility`,
+`wl_get_screen_width`, `wl_get_screen_height`, `wl_get_ui_scale`,
+`wl_get_camera_position`, `wl_get_camera_rotation`.
+Vector math (vector.lua): `wl_make_vector`, `wl_vector_add`,
+`wl_vector_subtract`, `wl_vector_multiply`, `wl_vector_dot`,
+`wl_vector_cross`, `wl_vector_length`, `wl_vector_normalize`,
+`wl_vector_distance`, `wl_vector_lerp`.
+
+Facts verified live: `wl_get_camera_rotation` returns `(roll, pitch, yaw)` in
+`(x, y, z)`; alignment integers 0/1/2/3 = Left/Center/Right/Fill; boxes clip
+children; the game spawns ~3 new props per executed chunk.
+From documentation only (not verified live yet): `wl_get_object_below`,
+`wl_is_object_valid`, direct game-function calls, the `wl_vector_*` backend.
+
+## 7. Testing infrastructure
+
+- `tests/cases.lua`
+  - `rng(seed)` — Park-Miller generator, identical sequences on every Lua.
+  - `random_case(rng)` — random rectangle, camera (position, rotation or
+    forward, distance 5–2600 cm), projection (perspective fov 40–120, near
+    1–10, optional far; orthographic), optional bow-tie point order.
+  - `random_convex(rng, n)` — random convex n-gon in screen space.
+  - `named_cases()` — the scenes in `examples/`: `tilted_inside`,
+    `diamond_8`, `diamond_7`, `corner_triangle`, `near_plane_wall`,
+    `floor_behind_camera`, `orthographic`, `covering_screen`,
+    `notes_7g_octagon` (live-recorded 8 vertices; regression check to 0.1 px).
+  - `fake_engine()` — installs `wl_*` globals into `_G` emulating objects,
+    parents, `wl_get_object_below`, deletion cascade, spawn quota, options
+    (float/int/string/bool/color), visibility, screen 1920×1080, UI scale 1.
+    Tests use it for the adapter: parents, options, read-back, surplus
+    deletion, no writes on invalid results, spawn quota, layer recreation,
+    two portals with one prefix, chain resized on point add/remove, render
+    size at creation.
+  - `install_vector_mocks(round)` — game vector functions from the pure-Lua
+    implementation; `round` can be float32 rounding.
+- `tests/test_all.lua` checks: projection vs the pinhole formula, edge
+  intersections, vertex counts 3–8, near plane (points 1e-9 from it), far
+  plane, orthographic, bow-tie input, camera-corner scenes vs ray casting,
+  N-gons (3, 5, 6, 8, 12 points; max frames 6 for a 12-gon), geometry
+  (every frame contains the polygon, every edge covered, intersection equals
+  the polygon; pixel sampling: 0 missing, 0 extra pixels), transform
+  round trips in all 4 modes, UMG order and pivot, relative chain exact
+  (≤ 1e-6 px), absolute-as-local shown wrong, content layer back to identity,
+  UI scale/pivot/base variants, the adapter on the fake engine.
+- `tests/sandbox_check.lua` runs `dist/game_bundle.lua` with the sandbox's
+  missing functions removed, then all named scenes, apply to the fake engine,
+  and the restore check (parent scale 2 → image scale 0.500).
+- `tools/make_examples.lua` — writes `examples/<case>.svg` (viewport,
+  polygon, frame parallelograms, recomputed intersection) and
+  `.txt` (the solve summary and the 7 options per frame + image).
+- `docs/frame_schema.svg` — hand-made schema used in `DOCUMENTATION.md` § 1:
+  panel A the 3D frame and the camera rays, panel B the screen projection with
+  the two strips, panel C two nested boxes whose intersection is the polygon
+  (the quadrilateral case). Keep it in sync if the decomposition wording changes.
+
+Example: run one named scene offline, exactly as `make_examples` does:
+
+```lua
+package.path = "src/?.lua;tests/?.lua;" .. package.path
+local cases = require("cases")
+local main  = require("main")
+for _, c in ipairs(cases.named_cases()) do
+  local r = main.solve{ points = c.points, camera = c.camera,
+                        projection = c.projection, viewport = { width = 1920, height = 1080 } }
+  print(c.name, r.status, r.vertex_count, r.frame_count)
+end
+```
+
+## 8. Building the game bundle
+
+`tools/build_bundle.lua` (run from the project root) concatenates the modules
+in dependency order into `dist/game_bundle.lua`, wraps each in
+`__mods[name] = function() … end`, installs a local `require`, and exposes
+`WF = { vector = …, matrix = …, …, main = …, unreal_adapter = … }`.
+No `require`, `load` or `io` is executed in the game; the build tool uses `io`
+on the build machine only. Rebuild after any source change and re-execute the
+bundle in the game once.
+
+## 9. Conventions when extending the code
+
+- Error style: every public function returns `nil, { code = …, message = … }`
+  on failure; codes are the list in `DOCUMENTATION.md` § 6. A new code must be
+  added there.
+- Geometry is in screen pixels, positive (clockwise on screen) orientation;
+  half-plane inside is `nx·x + ny·y + c ≥ 0`.
+- Never write absolute transforms into a child box; only the relative
+  `G_k`, recomposed from the decoded options.
+- Hot loops (clipping, frame solving) use plain arithmetic, not the game
+  vector backend.
+- Tolerances are constants on the module table (`VERIFY_TOL`, `SNAP_EPS`,
+  `CONTAIN_TOL`, …), not literals in code.
+- After source changes: `lua tools/build_bundle.lua && lua
+  tests/sandbox_check.lua && lua tools/make_examples.lua`, then update the
+  `README.md` status line and `docs/test_results.txt` from a test run.

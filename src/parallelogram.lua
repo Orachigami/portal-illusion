@@ -41,6 +41,8 @@ end
 
 -- Strips for a positive convex polygon. opts.skip_border = {width, height}
 -- to drop edges on the viewport border.
+-- Returns the strip list: { nx, ny, lo, hi, lo_tight, hi_tight, edges }
+-- (the band between the edge line and the farthest vertex, + margin on loose sides).
 function parallelogram.strips(poly, opts)
   opts = opts or {}
   local hs = polygon.halfplanes(poly)
@@ -197,6 +199,8 @@ end
 
 -- Full decomposition: polygon -> list of parallelograms.
 -- opts: margin, pairing ("best" | "adjacent"), skip_border = {width, height}
+-- Returns parallelograms = { { o, u, v, corners, strips, edges, sin } },
+--         info = { strips, pairs }   |   nil, { code, message }.
 function parallelogram.decompose(poly, opts)
   opts = opts or {}
   if not polygon.is_convex(poly) then return err("non_convex", "polygon must be convex and positive") end

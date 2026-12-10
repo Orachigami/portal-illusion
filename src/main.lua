@@ -17,6 +17,35 @@ local main = {}
 
 main.VERIFY_TOL = 1e-3 -- px, frame intersection vs reference polygon
 main.FULLSCREEN_TOL = 1e-6 -- relative area, rounding allowance for "fills the screen"
+main.PLANE_EPS = 1e-3      -- dead zone around the portal plane, relative to the portal size
+
+-- Camera position vs the plane of the portal. No state is kept: the caller
+-- passes the previous camera position (prev_pos, may be nil).
+--   distance       signed distance camera -> plane (sign is arbitrary but the same
+--                  for prev and now, so only a change of sign means something)
+--   on_plane       |distance| < eps: no definite side this frame
+--   crossed        previous and current camera are on definite, opposite sides
+-- Params: points = portal points, cam_pos = current camera position,
+--         prev_pos = camera position of the previous frame (nil on the first).
+-- Returns { distance, eps, on_plane, crossed, prev_distance? };
+-- returns nil if the points or the camera cannot give a plane.
+function main.plane_state(points, cam_pos, prev_pos)
+  local cp = cam_pos and vector.to3(cam_pos)
+  if not cp then return nil end
+  local ordered, info = projection.validate_points(points)
+  if not ordered then return nil end
+  local n, c = info.normal, info.centroid
+  local eps = main.PLANE_EPS * info.size
+  local d = vector.dot3(vector.sub3(cp, c), n)
+  local st = { distance = d, eps = eps, on_plane = math.abs(d) < eps, crossed = false }
+  local pp = prev_pos and vector.to3(prev_pos)
+  if pp then
+    local dp = vector.dot3(vector.sub3(pp, c), n)
+    st.prev_distance = dp
+    st.crossed = (dp <= -eps and d >= eps) or (dp >= eps and d <= -eps)
+  end
+  return st
+end
 
 local function fail(stage, e)
   return { status = "error", stage = stage, code = e and e.code or "unknown", message = e and e.message or "",
@@ -28,6 +57,8 @@ local function viewport_rect(vw, vh)
 end
 
 -- Region that the engine would show: viewport rect clipped by every frame.
+-- Params: result = a main.solve result (status ok).
+-- Returns region (clipped screen polygon), abs_list (absolute transform of each frame).
 function main.reconstruct(result)
   local model = result.model
   local region = viewport_rect(model.width, model.height)
@@ -51,6 +82,10 @@ end
 --   options    = { margin = 4, pairing = "best"|"adjacent", skip_border_edges = true,
 --                  model = { mode = "auto", pivot = {x,y}, base = {...}, root = affine, ... } }
 -- }
+-- Returns { status = "ok", polygon, vertex_count, frame_count, frames = { {index, params,
+-- corners, edges, absolute, local_transform} }, image, model, fills_screen,
+-- diagnostics, verification },
+--      or { status = "error", stage, code, message }  (see DOCUMENTATION.md, error codes).
 function main.solve(input)
   if type(input) ~= "table" then return fail("input", { code = "invalid_input", message = "input must be a table" }) end
   local opts = input.options or {}
@@ -127,8 +162,10 @@ function main.solve(input)
 end
 
 -- Content image for an existing chain of boxes: reverts every parent transform.
--- parent_params = list of option tables, outermost box first.
+-- parent_params = list of option tables, outermost box first (7 values each).
 -- opts = { width, height, image_rect, pivot, base, image_base, root, mode, ... }
+-- Returns { status = "ok", image = {params, corner_error, width, height}, model }
+--      or { status = "error", stage, code, message }.
 function main.restore_image(parent_params, opts)
   local m = frame_solver.make_model(opts)
   local img, e = frame_solver.restore_image(parent_params, m)
@@ -137,6 +174,7 @@ function main.restore_image(parent_params, opts)
 end
 
 -- Checks that every value that would be written is finite.
+-- Params: result = a main.solve result. Returns true, or false + the reason.
 function main.validate_result(result)
   if type(result) ~= "table" or result.status ~= "ok" then return false, "result is not ok" end
   local names = frame_solver.PARAM_NAMES
@@ -154,6 +192,9 @@ function main.validate_result(result)
 end
 
 -- Writes the result through the adapter. Nothing is written if validation fails.
+-- Params: result = main.solve result; adapter = unreal_adapter; opts = apply options
+--   (layer, prefix, color, image_options, verify).
+-- Returns true, chain  |  false, { code, message }.
 function main.apply(result, adapter, opts)
   local ok, m = main.validate_result(result)
   if not ok then return false, { code = "invalid_result", message = m } end
@@ -185,9 +226,21 @@ end
 --   options      = {...}, color, image_options, verify,
 --   keep_visible_behind = false,       true: do not hide the portal when all points are
 --                                      behind the view (it keeps its last written shape)
+--   prev_camera = {x,y,z},             camera position of an earlier frame, kept by the caller
+--                                      (nil on the first frame); enables on_plane_cross
+--   on_plane_cross = function(info),   called when the camera crossed the portal plane
+--                                      between prev_camera and now (see main.plane_state);
+--                                      called before projection, so it also works in
+--                                      frames where the portal is a degenerate sliver
+--   on_behind = function(result),      called on every run in which all points are behind
+--                                      the view (also when keep_visible_behind is true)
 --   on_fullscreen = function(result),  called on every run in which the portal image
 --                                      covers the whole screen, after it was written
 -- }
+-- Returns the main.solve result with added point_names (and plane fields),
+--   plus hidden/behind when the chain was hidden; on error the failing result
+--   with point_names kept. A game-function error is returned as code
+--   "engine_error" with the original message (run_in_game protects the caller).
 function main.run_in_game(opts)
   -- game functions raise Lua errors (for example a missing object option);
   -- they come back as code "engine_error" instead of stopping the caller
@@ -213,20 +266,33 @@ function main.run_in_game_unprotected(opts)
   local options = {}
   for k, v in pairs(opts.options or {}) do options[k] = v end
   options.model = adapter.ui_model(options.model, viewport)
+  local camera = adapter.read_camera()
+  local plane = main.plane_state(points, camera and camera.position, opts.prev_camera)
+  if plane and plane.crossed and opts.on_plane_cross then
+    opts.on_plane_cross(plane)
+  end
   local input = {
     points = points,
-    camera = adapter.read_camera(),
+    camera = camera,
     projection = opts.projection or { type = "perspective", fov_deg = 90, near = projection.DEFAULT_NEAR },
     viewport = viewport,
     options = options,
   }
   local result = main.solve(input)
   result.point_names = names
+  if plane then
+    result.plane_distance = plane.distance
+    result.camera_on_plane = plane.on_plane
+    result.crossed_plane = plane.crossed
+  end
   if result.status ~= "ok" then
     -- all points behind the view: hide the chain instead of leaving a stale picture
-    if result.code == "not_visible" and result.behind_camera == #points
-      and not opts.keep_visible_behind then
-      result.hidden = adapter.set_chain_visible(opts.prefix or "PRJ_", false, opts)
+    if result.code == "not_visible" and result.behind_camera == #points then
+      result.behind = true
+      if not opts.keep_visible_behind then
+        result.hidden = adapter.set_chain_visible(opts.prefix or "PRJ_", false, opts)
+      end
+      if opts.on_behind then opts.on_behind(result) end
     end
     return result
   end
@@ -234,6 +300,7 @@ function main.run_in_game_unprotected(opts)
   if not ok then
     local f = fail("apply", ae)
     f.point_names = names
+    if plane then f.plane_distance, f.camera_on_plane, f.crossed_plane = plane.distance, plane.on_plane, plane.crossed end
     return f
   end
   if result.fills_screen and opts.on_fullscreen then opts.on_fullscreen(result) end

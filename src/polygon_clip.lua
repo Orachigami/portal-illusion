@@ -3,7 +3,11 @@
 -- clip_homogeneous : clips a polygon of clip-space vertices {x,y,z,w} against
 --                    planes a*x + b*y + c*z + d*w >= 0 (inside). No division
 --                    happens here, so points behind the camera are safe.
+--                    Params: poly = clip-space vertex list; planes = view_volume_planes.
+--                    Returns the clipped vertex list, possibly empty.
 -- clip_halfplanes  : clips a 2D polygon against half-planes nx*x + ny*y + c >= 0.
+--                    Params: poly = 2D vertex list; halfplanes = polygon.halfplanes.
+--                    Returns the clipped vertex list, possibly empty.
 --
 -- Both accept any number of input vertices and return a new vertex list
 -- (possibly empty). New vertices are linear interpolations at the edge

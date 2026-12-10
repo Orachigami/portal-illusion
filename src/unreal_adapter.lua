@@ -51,11 +51,13 @@ local function err(code, message) return nil, { code = code, message = message }
 
 -- ---------------------------------------------------------------- reading
 
+-- Game object named `name` (anywhere in the scene), or nil.
 function unreal_adapter.find(name)
   return wl_get_object(name)
 end
 
--- Object named `name` somewhere below `parent` (any depth).
+-- Object named `name` somewhere below `parent` (any depth); nil when absent.
+-- parent = nil searches the whole scene.
 function unreal_adapter.find_below(name, parent)
   if parent == nil then return unreal_adapter.find(name) end
   return wl_get_object_below(name, parent)
@@ -80,6 +82,7 @@ end
 
 -- The portal's UI layer: opts.layer (name) or config.layer_name.
 -- create = true spawns a UILayer with that name when none exists.
+-- Returns layer, layer_name  |  nil, { code, message } (missing_layer / spawn_quota).
 function unreal_adapter.get_layer(opts, create)
   local cfg = unreal_adapter.config
   local name = (opts and opts.layer) or cfg.layer_name
@@ -148,6 +151,8 @@ function unreal_adapter.read_camera()
            rotation = { roll = r.x, pitch = r.y, yaw = r.z } }
 end
 
+-- World positions of the named point objects, in the given order.
+-- opts = { points_parent? }. Returns { {x,y,z}, ... } | nil, { code, message }.
 function unreal_adapter.read_points(names, opts)
   local pts = {}
   for i = 1, #names do
@@ -343,6 +348,8 @@ end
 -- Reverts all parent transformations on the image under an EXISTING chain
 -- (for example a hierarchy built by hand). Reads the boxes' options from the
 -- game, computes the inverse, writes it to the image.
+-- Returns true, { status = "ok", image = {params, corner_error, width, height} }
+--      | false, { code, message } (missing_box / missing_layer / spawn_quota / solver codes).
 -- opts = { prefix = "PRJ_" }  -> boxes PRJ_1, PRJ_2, ... and image PRJ_IMG
 --     or { boxes = {"Box A", "Box B"}, image = "My Image" }
 --     + image_rect = {x,y,w,h} (screen rect for the restored image, default viewport),
@@ -401,6 +408,7 @@ end
 
 -- Removes the chain (boxes and render target) below the portal's layer.
 -- opts = { layer = ..., remove_layer = false }
+-- Returns the number of deleted objects.
 function unreal_adapter.remove_chain(prefix, opts)
   prefix = prefix or "PRJ_"
   local removed = 0

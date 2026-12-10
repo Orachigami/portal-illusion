@@ -69,6 +69,8 @@ function projection.camera_basis(camera)
   return { pos = pos, f = f, r = r, u = u }
 end
 
+-- world point -> view point (x right, y up, z = depth), cm.
+-- Params: basis = projection.camera_basis result; p = world point {x,y,z}.
 function projection.to_view(basis, p)
   local d = vector.sub3(p, basis.pos)
   return { x = vector.dot3(d, basis.r), y = vector.dot3(d, basis.u), z = vector.dot3(d, basis.f) }
@@ -80,6 +82,8 @@ end
 --     or { type = "orthographic", width = <world units across the viewport>, height = nil,
 --          near = 0, far = nil }
 -- viewport = { width = px, height = px }
+-- Returns the projection parameters P = { kind, vw, vh, kx, ky, near, far }
+--      or nil, { code, message }.
 function projection.build(proj, viewport)
   if type(viewport) ~= "table" or not is_finite(viewport.width) or not is_finite(viewport.height)
     or viewport.width <= 0 or viewport.height <= 0 then
@@ -215,8 +219,10 @@ function projection.cyclic_order(points)
 end
 
 -- Validates the 3D input: N >= 3 coplanar points forming a convex polygon
--- (any order: they are sorted around their centroid). Returns ordered points,
--- info or nil, err.
+-- (any order: they are sorted around their centroid).
+-- Returns ordered points, info = { order, normal, centroid, size, count, planarity,
+--          is_rectangle, max_corner_cos }
+--      or nil, { code, message }.
 function projection.validate_points(points)
   if type(points) ~= "table" or #points < 3 then
     return err("invalid_points", "at least 3 points are required")
@@ -278,7 +284,9 @@ projection.validate_rect = projection.validate_points  -- old name
 -- ----------------------------------------------------------- main function
 
 -- Projects a planar convex polygon given by N >= 3 world points.
--- Returns { polygon = screen polygon (positive orientation), ... } or nil, err.
+-- Returns { polygon = screen polygon (positive orientation), clipped_vertex_count,
+--           behind_camera, active_planes, input (validate_points info), projection (P) }
+--      or nil, { code, message; behind_camera count in not_visible }.
 function projection.project_polygon(points, camera, proj, viewport)
   local pts, info = projection.validate_points(points)
   if not pts then return nil, info end

@@ -1,0 +1,472 @@
+# Portal Frames — user documentation (portal builders)
+
+For developers of the library itself, see `DEVELOPER.md`. The `README.md` keeps
+the quick algorithm summary and the test status.
+
+---
+
+## 1. What this project does
+
+A portal in the game is built from a UI stack:
+
+- a **UI Render Target** prop fills the whole screen with the image of a second
+  camera (the portal camera). Setting up that camera and what it renders is
+  **out of scope** here.
+- If the render target is left on the screen, it is a full-screen rectangle —
+  not a portal. To get the portal illusion, the render target must show **only
+  inside the screen projection of the portal frame** (the flat 3D polygon where
+  the portal opening is).
+
+The trick is the UI **Vertical Box**: a box renders only the area of its layout
+rect; everything outside is clipped and children outside it do not show. So a
+chain of nested Vertical Boxes shows only the **intersection** of their areas.
+
+A convex polygon on the screen is exactly the intersection of half-planes of
+its edges. A pair of non-parallel half-plane bands (a "strip") intersects in a
+**parallelogram**. This project:
+
+1. projects the portal polygon (N ≥ 3 coplanar points in 3D) to screen pixels,
+   clipping it to the viewport;
+2. decomposes the screen polygon into a small set of parallelograms, one per
+   UI Vertical Box, so that the intersection of all parallelograms **equals**
+   the polygon (screen border edges are already clipped by the screen);
+3. converts each parallelogram into the 7 transform options
+   (`XScale, YScale, XShear, YShear, RotationOffset, XPositionOffset,
+   YPositionOffset`) of the box **relative to its parent**;
+4. places the UI Render Target under the deepest box, with the exact inverse of
+   the whole parent chain, so the content image lands where it would be with no
+   parents. Each box cuts it; only the fragment inside the portal polygon stays
+   visible.
+
+Every result is verified: the options are written to the game, read back, and
+the frame intersection is recomputed from the decoded options and compared with
+the reference polygon (tolerance 1e-3 px).
+
+```
+Portal UI Layer (UILayer)
+ └─ PRJ_1 (UIVerticalBox)     shows parallelogram 1
+     └─ PRJ_2 (UIVerticalBox) shows parallelogram 2
+         └─ …
+             └─ PRJ_IMG (UIRenderTarget)   the content image, cut by every box
+```
+
+![Frame construction: 3D frame → strips → parallelograms (panel 1: the camera
+looks at the flat frame; panel 2: screen strips; panel 3: two nested boxes)](docs/frame_schema.svg)
+
+The number of boxes is decided by the shape, not by you: a rectangle inside the
+screen needs 1 box, a generic perspective quad 2, a 12-gon at most 6, a portal
+covering the whole screen 0.
+
+---
+
+## 2. Coordinates and transform order
+
+| space | axes | units |
+|---|---|---|
+| world | Unreal Engine: X forward, Y right, Z up (left-handed) | cm |
+| view | camera at origin, x right, y up, z = depth | cm |
+| clip | homogeneous `(X, Y, Z, W)`, visible: `−W ≤ X,Y ≤ W`, `Z ≥ −W` | — |
+| screen | top-left pixel corner, x right, y down | px |
+| UI layout | a box filling the layer measures `screen / ui_scale` | layout units |
+
+Camera orientation can be given as `rotation = {pitch, yaw, roll}` (degrees) or
+as `forward` (+ optional `up`). `wl_get_camera_rotation()` returns
+`(roll, pitch, yaw)` in `(x, y, z)` — verified live; the adapter converts it.
+
+**A box's transform** (UMG `FWidgetTransform`, in this order): Scale → Shear →
+Rotation → Translation, about the render pivot `p` (default: the rect center):
+
+```
+G(c) = base.xy + p + T + M·(c − p)
+M    = R(RotationOffset) · Sh(XShear, YShear) · S(XScale, YScale)
+```
+
+**Nesting:** the absolute screen transform of box *k* is
+`A_k = root ∘ G_1 ∘ … ∘ G_k`, where `root` maps UI layout units to screen
+(`ui_scale`; identity at scale 1). Each box stores only its **relative**
+transform `G_k = A_(k−1)⁻¹ ∘ A_k`. Writing absolute values into a child is
+wrong; the tests check that it fails.
+
+---
+
+## 3. End-to-end walkthrough: building a portal
+
+### Step 1 — install the bundle
+
+`dist/game_bundle.lua` is one chunk containing all modules (the game Lua has no
+`require`). Rebuild it from the project root with `lua tools/build_bundle.lua`
+when the sources change; it defines the global table `WF`.
+
+Execute the bundle **once** in the game, for example as the `Code` of a Lua
+prop. After that `WF` is available in every script (the game's Lua context is
+shared by all scripts).
+
+### Step 2 — place the portal points
+
+Create props that mark the corners of the portal opening, named:
+
+```
+point_001, point_002, point_003, …
+```
+
+Any number ≥ 3, in any order, in one plane, forming a convex polygon. The
+bundle finds `point_001`, `point_002`, … automatically, as long as the names
+exist; adding or deleting point objects changes the portal shape and the box
+chain grows or shrinks to match. If you prefer other names, pass
+`point_names = {...}`, `point_prefix = "…"`, and optionally `points_parent`
+(search the points only below that object).
+
+### Step 3 — run the solver every frame
+
+```lua
+local r = WF.main.run_in_game{
+  layer  = "Portal UI Layer",   -- this portal's UI layer (name)
+  prefix = "PRJ_",             -- box and render-target names below that layer
+}
+-- run_in_game is meant to run EVERY frame: do not print every frame, it floods
+-- the log. Print only in testing, or when something changes, e.g.
+-- if r.status ~= last_status then print(r.status, r.code, r.message) last_status = r.status end
+if r.status ~= last_status then print(r.status, r.code, r.message, #(r.point_names or {}), r.vertex_count, r.frame_count) last_status = r.status end
+```
+
+`run_in_game` reads the camera (`wl_get_camera_position` /
+`wl_get_camera_rotation`) and the screen size, finds the points, solves, and
+writes the UI:
+
+- the UI **layer** is found by name, or spawned as a `UILayer` when missing;
+- boxes `PRJ_1 … PRJ_N` and the render target `PRJ_IMG` are created below the
+  layer, parented into the chain, aligned `Fill` (integers 3), and each box's
+  7 transform options are written and **read back** for verification;
+- a newly spawned `UIRenderTarget` gets `RenderWidth`/`RenderHeight` = screen
+  size immediately (in layout units, screen / ui_scale); they are rewritten
+  only when the value changes;
+- the render target content is the exact inverse of the parent chain, so it
+  renders as a plain full-screen layer in screen space.
+
+The default projection is `{ type = "perspective", fov_deg = 90, near = 0.01 }`
+— pass `projection = {...}` to change it (see § 4).
+
+### Step 4 — connect the render target
+
+The bundle only positions `PRJ_IMG`; the content is yours. Set the
+`ReferenceCamera` option of `PRJ_IMG` to the portal camera by hand in the game
+(the bundle never writes `ReferenceCamera` or `URL` — they are protected
+options). Color is left at the default white unless you pass
+`color = {r, g, b, a}`.
+
+### Step 5 — check the result
+
+The result table tells everything:
+
+```
+r.status          "ok" or "error"
+r.vertex_count    vertices of the clipped screen polygon (3..10)
+r.frame_count     boxes used
+r.fills_screen    true when the portal image covers the whole screen
+r.behind_camera   points behind the camera (all → the chain is hidden)
+r.verification    max_vertex_distance, areas (self-check, px / px²)
+```
+
+Example output of the offline test tool for the `diamond_8` scene (a diamond
+bigger than the screen, clipped to 8 vertices by the four borders):
+
+```
+case diamond_8
+status ok
+vertices 8 (clipped 8), frames 1, points behind camera 0, planes cut: left, right, bottom, top
+polygon (px): (0.000, 400.000) (400.000, 0.000) (1520.000, 0.000) (1920.000, 400.000)
+            (1920.000, 680.000) (1520.000, 1080.000) (400.000, 1080.000) (0.000, 680.000)
+verification: max vertex distance 4.55e-013 px, area 1753600.000 vs 1753600.000 px^2
+frame 1 (relative):  XScale=0.810227  YScale=1.440403  XShear=0.000000  YShear=0.000000
+                     RotationOffset=45.000000  XPositionOffset=0.000000  YPositionOffset=-0.000000
+content image (relative):  XScale=0.964237  YScale=0.964237  XShear=15.642246  YShear=15.642246
+                     RotationOffset=-45.000000  XPositionOffset=-0.000000  YPositionOffset=-0.000000
+```
+
+![diamond_8: a diamond clipped to 8 vertices, one frame](examples/diamond_8.svg)
+
+One box suffices here: the diamond is a parallelogram.
+
+### Step 6 — clean up
+
+```lua
+WF.unreal_adapter.remove_chain("PRJ_", { layer = "Portal UI Layer", remove_layer = false })
+```
+
+Deletes the boxes and the render target below the layer; the layer stays unless
+`remove_layer = true`. If the layer is deleted by other means, the next
+`run_in_game` spawns the layer and the whole chain again.
+
+### Known in-game constraints
+
+- **Spawn quota:** the game spawns about 3 new props per executed chunk. If the
+  result code is `spawn_quota`, run the same call again in the next frame;
+  existing objects are reused. A first run with many points may need a few
+  frames.
+- **Near plane:** the default near plane is **0.01 cm**, not the renderer's
+  10 cm. The portal is a UI cut-out, not geometry clipped by the renderer, so
+  everything in front of the eye must be visible. With `near = 10` a camera a
+  few cm from the portal plane lost most of the cut (a small triangle instead of
+  the rest of the screen). If you pass your own projection, do not set
+  `near = 10`.
+- **UI scale:** boxes measure layout units = screen / ui_scale; the adapter
+  reads `wl_get_ui_scale()` and fills `root`/`base` automatically. Non-integer
+  scale is fine.
+- **Game function errors:** an error raised by a `wl_*` function is caught by
+  `run_in_game` and returned as `engine_error` with the original message; your
+  script is not interrupted.
+
+---
+
+## 4. Usage examples
+
+The `examples/` folder holds a picture for every scene below: the screen, the
+projected polygon (red fill), each frame parallelogram (dashed, labeled), and
+the intersection recomputed from the solved options. In the schema picture
+above, panel B is exactly the `corner_triangle` scene.
+
+### Full-screen portal from 4 points (the minimal call)
+
+```lua
+WF.main.run_in_game{ layer = "Portal UI Layer", prefix = "PRJ_" }
+```
+
+### A tilted quad (2 boxes)
+
+Scene `tilted_inside` (camera at origin looking along +X, fov 90, roll 10; the
+quad is tilted in depth). The clipped polygon stays a quadrilateral, and the
+solver needs 2 boxes:
+
+```
+vertices 4, frames 2
+polygon (px): (1148.850, 325.341) (1159.468, 589.594) (701.381, 731.823) (651.898, 436.250)
+frame 1 (relative): XScale=0.159876 YScale=0.473314 XShear=5.139924 YShear=5.139924 RotationOffset=82.558944
+frame 2 (relative): XScale=0.995901 YScale=1.014520 XShear=5.786391 YShear=5.786391 RotationOffset=171.784992
+```
+
+![tilted_inside: a tilted quadrilateral, two frames](examples/tilted_inside.svg)
+
+The same call in the game: the boxes are reused between frames; only the option
+values change.
+
+### Portal covering the whole screen (0 boxes)
+
+When the portal polygon covers the whole viewport, all four border edges are
+skipped (the screen clips them), so **no boxes are needed**:
+`frame_count = 0`, `fills_screen = true`. The render target stays a plain
+full-screen layer. `run_in_game` writes the zero-frame chain: the render target
+is parented directly under the layer.
+
+Use `on_fullscreen = function(result) … end` to get a callback on those frames.
+
+![covering_screen: the polygon covers the viewport, 0 boxes](examples/covering_screen.svg)
+
+### Polygon clipped to a screen corner (3 vertices)
+
+Scene `corner_triangle` — a diamond whose corner sits at the screen corner, cut
+by the left and top borders:
+
+```
+vertices 3 (clipped 5), planes cut: left, top
+polygon (px): (200.000, 0.000) (0.000, 200.000) (0.000, 0.000)
+frame 1 (relative): XScale=0.075740 YScale=0.269299 RotationOffset=-135.000000
+                    XPositionOffset=-911.414214 YPositionOffset=-491.414214
+```
+
+![corner_triangle: triangle at the screen corner, one strip (panel B of the schema)](examples/corner_triangle.svg)
+
+### Points behind the camera
+
+- **Partially behind** (`near_plane_wall`: 2 of 4 points behind the camera,
+  camera a few cm from the portal plane): the near plane cuts the polygon; the
+  result is 6 vertices and 2 boxes. The cut edge is a real geometric clip in
+  clip space, not a clamp.
+- **All behind** (`floor_behind_camera` keeps points in front; the pure
+  behind case): `run_in_game` returns `not_visible` with
+  `behind_camera = N` and hides the whole chain
+  (`wl_set_object_visibility(PRJ_1, false, true)`), so no stale picture is
+  left. Use `keep_visible_behind = true` to keep the last shape visible, and
+  `on_behind = function(result) … end` for a callback.
+
+![near_plane_wall: the near plane cuts the polygon at x = 480 px](examples/near_plane_wall.svg)
+![floor_behind_camera: camera inside the plane region, points behind it](examples/floor_behind_camera.svg)
+
+### Crossing the portal plane
+
+```lua
+local prev = nil
+local function frame()
+  local r = WF.main.run_in_game{
+    prev_camera = prev,
+    on_plane_cross = function(info)   -- signed distance camera -> portal plane
+      print("crossed, distance", info.distance, info.crossed)
+    end,
+  }
+  prev = WF.unreal_adapter.read_camera().position
+  return r
+end
+```
+
+`on_plane_cross` fires when the camera moves from one side of the portal plane
+to the other between two frames — it also fires in frames where the portal is
+an edge-on sliver (`degenerate_polygon`), because the check runs before
+projection.
+
+### Several portals
+
+Each portal gets its own UI layer and its own point parent:
+
+```lua
+WF.main.run_in_game{ layer = "Portal A", prefix = "PRJ_", points_parent = "Portal A points" }
+WF.main.run_in_game{ layer = "Portal B", prefix = "PRJ_", points_parent = "Portal B points" }
+```
+
+Names are looked up only **below** each layer (`wl_get_object_below`), so the
+same `prefix` can be reused; each portal's chain grows and shrinks
+independently.
+
+### Hand-built hierarchy: restoring the content image
+
+For boxes built by hand (not by `run_in_game`), compute the inverse chain from
+the boxes' **current options** in the game:
+
+```lua
+WF.unreal_adapter.restore_image{
+  boxes = { "Box A", "Box B" },   -- outermost first, found below opts.layer
+  image = "Picture",             -- a UIRenderTarget; spawned if missing
+  image_options = { string = { Image = "..." } },  -- extra options, color etc.
+}
+```
+
+The math: `G_img = A_parent⁻¹ ∘ target`. The whole affine chain is inverted,
+not each option on its own — inverting options separately misplaces the image
+by tens to hundreds of pixels (a parent scale of 2 makes the image offset of
+100 become −50, rotation and shear do not commute with scale).
+`image_rect = {x, y, w, h}` places the image on a part of the screen instead of
+the full viewport.
+
+### Pure geometry, without the UI
+
+```lua
+local r = WF.main.solve{
+  points     = { {x=945.98, y=-330.79, z=311.66}, {x=954.08, y=-470.23, z=452.34},
+                 {x=848.37, y=-456.12, z=193.06}, {x=856.28, y=-595.48, z=333.82} },
+  camera     = { position = {x=811.854, y=-437.304, z=387.384},
+                 rotation = { pitch = -31.363, yaw = -18.911, roll = 0 } },
+  projection = { type = "perspective", fov_deg = 90, near = 0.01 },
+  viewport   = { width = 1920, height = 1080 },
+}
+-- r.frames[i].params — 7 options for box i; r.image.params — for the render target
+```
+
+`WF.main.reconstruct(r)` recomputes the visible region (engine emulation) from
+the options; `WF.main.restore_image(parent_params, {width=1920, height=1080})`
+is the pure-math version of the image restore.
+
+### Calibrated projection (`fov_y_deg`)
+
+The default vertical fov follows from the aspect ratio. If the game's screen law
+is calibrated (measured px-per-ndc), express it as `fov_x` / `fov_y` and pass
+both:
+
+```lua
+projection = { type = "perspective", fov_deg = fov_x, fov_y_deg = fov_y, near = 10 }
+```
+
+Scene `notes_7g_octagon` reproduces a live-recorded 8-vertex scene to within
+0.1 px with exactly this. Orthographic:
+
+```lua
+projection = { type = "orthographic", width = 400, near = 0 }
+```
+
+![orthographic: 4 vertices, one frame](examples/orthographic.svg)
+
+Scene `notes_7g_octagon` reproduces a live-recorded 8-vertex scene to within
+0.1 px with exactly this (2 frames):
+
+![notes_7g_octagon: live-recorded octagon, 2 frames](examples/notes_7g_octagon.svg)
+
+### Tuning options
+
+```lua
+options = {
+  margin = 4,              -- px, distance of parallelogram loose sides from the polygon
+  pairing = "best",        -- "best": fewest frames, widest smallest angle (exhaustive ≤ 12 strips)
+                           -- "adjacent": pair edges in polygon order
+  skip_border_edges = true,-- screen-clipped edges get no strip (default true)
+  model = {
+    mode = "auto",         -- "auto" | "optimal" | "rotation" | "shear" (see DEVELOPER.md)
+    pivot = {x=0.5, y=0.5}, base = {x,y,w,h}, image_base = {...}, root = affine,
+    max_shear_deg = 89, scale_min = 1e-4, scale_max = 1e4,
+    image_rect = nil,      -- {x,y,w,h}: image region on the screen
+  },
+}
+```
+
+`verify = false` skips the read-back check (writes faster, no verification).
+
+---
+
+## 5. All `run_in_game` options
+
+| key | default | meaning |
+|---|---|---|
+| `layer` | `"Portal UI Layer"` | UI layer of this portal; found by name, spawned as `UILayer` when missing |
+| `prefix` | `"PRJ_"` | box names `PRJ_1…PRJ_N`, render target `PRJ_IMG`; searched only below the layer |
+| `point_names` | — | explicit point object names (≥ 3) |
+| `point_prefix` | `"point_"` | automatic names `point_001, point_002, …` |
+| `points_parent` | — | search points only below this object |
+| `projection` | `{perspective, fov 90, near 0.01}` | camera projection parameters |
+| `options` | `{}` | `margin`, `pairing`, `model`, … (§ 4) |
+| `color` | — | `{r,g,b,a}` written to the render target; default white untouched |
+| `image_options` | — | extra `float`/`integer`/`string`/`bool` option groups for the render target; `ReferenceCamera`/`URL` are never written |
+| `verify` | `true` | read back every written option |
+| `keep_visible_behind` | `false` | do not hide the chain when all points are behind |
+| `prev_camera` | — | camera position of the previous frame (enables `on_plane_cross`) |
+| `on_plane_cross` | — | called when the camera crossed the portal plane |
+| `on_behind` | — | called every run with all points behind |
+| `on_fullscreen` | — | called every run with the portal covering the screen |
+
+---
+
+## 6. Error codes
+
+`run_in_game` / `solve` return `{status = "error", stage, code, message}`.
+Nothing is written to the UI for an invalid result.
+
+| code | stage | what it means |
+|---|---|---|
+| `invalid_input` | input | input is not a table |
+| `invalid_points` | input | < 3 points, > 64, non-finite, coincident points, collinear, non-coplanar, points inside the others (non-convex), zero edge |
+| `invalid_camera` | projection | fov out of (0, 179.9), `near ≤ 0` (perspective), `far ≤ near`, unknown projection type, missing orientation, `up` ∥ `forward` |
+| `invalid_viewport` | projection | viewport width/height missing, non-finite, ≤ 0 |
+| `not_visible` | projection | polygon outside the view volume; `behind_camera = N` (all → chain hidden) |
+| `degenerate_polygon` | projection | polygon edge-on (thinner than 0.25 px) |
+| `non_convex` | decomposition | projected polygon is not convex |
+| `degenerate_parallelogram` | decomposition | strip directions nearly parallel, zero-length side |
+| `decomposition_failed` | decomposition | polygon leaves a parallelogram beyond tolerance |
+| `singular_matrix` / `mirrored_matrix` / `invalid_matrix` | frame_solver | transform cannot be decomposed into the 7 options |
+| `invalid_scale` / `invalid_shear` | frame_solver | decomposition outside the configured limits |
+| `solver_mismatch` | frame_solver | recomposed frame corners differ beyond tolerance |
+| `verification_failed` | verification | frame intersection ≠ reference polygon beyond 1e-3 px |
+| `missing_layer` | apply | UI layer not found and not created |
+| `spawn_quota` | apply | game refused a spawn; run the call again next frame |
+| `readback_mismatch` | apply | the written option did not read back (tolerance 1e-3 relative) |
+| `engine_error` | engine | a `wl_*` function raised an error; the original message is kept |
+
+---
+
+## 7. Troubleshooting
+
+- **"point_001 not found"** — the point props exist in the scene; check the
+  names (exact case), `points_parent`, and that `run_in_game` runs after the
+  bundle. Engine errors now come back as `engine_error`, not "not found".
+- **The cut is a small triangle near a corner** — you passed `near = 10`; the
+  portal is a UI cut-out, use `near = 0.01` (default).
+- **`spawn_quota` on the first frame** — expected; the chain rebuilds over a
+  few frames.
+- **The image is offset when scaled** — check the UI scale: the adapter reads
+  `wl_get_ui_scale()`; a hand-built chain must use the same `root`/`base` model.
+- **Shear angles near 89°** — some matrices cannot be expressed with rotation 0;
+  set `model.mode = "optimal"` (minimizes the largest shear) or `"rotation"`.

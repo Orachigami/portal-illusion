@@ -22,8 +22,10 @@ function vector.is_finite(n)
   return type(n) == "number" and n == n and n ~= HUGE and n ~= -HUGE
 end
 
--- Two-argument arctangent built on the one-argument math.atan
--- (math.atan2 is missing in the game sandbox; math.atan(y, x) is 5.3 only).
+-- Two-argument arctangent. In Lua 5.3 math.atan(y, x) already accepts the two
+-- arguments (x defaults to 1, quadrants and x == 0 handled), so on 5.3 this
+-- wrapper is only a thin re-export; the explicit branch form is kept for Lua 5.1 /
+-- LuaJIT / the game sandbox, where math.atan takes a single argument.
 function vector.atan2(y, x)
   if x > 0 then return atan(y / x) end
   if x < 0 then

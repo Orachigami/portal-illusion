@@ -1,5 +1,10 @@
 # 3D portal polygon → clipped screen polygon → nested UI frames (Lua 5.3)
 
+User documentation for portal builders: `DOCUMENTATION.md` (concepts, end-to-end
+setup, usage examples, visuals). Developer API reference: `DEVELOPER.md`.
+Frame construction schema: `docs/frame_schema.svg`; per-scene pictures:
+`examples/*.svg`.
+
 Implementation of `TASK.md`. The visible screen projection of a flat 3D portal
 (a rectangle, or any convex polygon given by N ≥ 3 points) is rebuilt from
 nested, clipping UI Vertical Boxes. Each box shows one parallelogram. The

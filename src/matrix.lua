@@ -4,7 +4,7 @@
 -- affine2 : { m11, m12, m21, m22, tx, ty }
 --     x' = m11*x + m12*y + tx
 --     y' = m21*x + m22*y + ty
--- affine_mul(A, B) = A o B  (B is applied first, then A).
+-- affine_mul(A, B) = A o B  (B is applied first, then A). Returns a new affine.
 
 local vector = require("vector")
 local is_finite = vector.is_finite

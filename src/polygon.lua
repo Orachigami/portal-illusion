@@ -66,7 +66,10 @@ local function line_dist(a, b, p)
 end
 
 -- Removes duplicate and collinear vertices, makes the orientation positive.
--- Returns poly or nil, error_code.
+-- Params: poly = any finite vertex list; eps, min_area = merge/collinearity and
+--         degeneracy limits (defaults DEFAULT_EPS / DEFAULT_MIN_AREA, px).
+-- Returns the normalized polygon (positive, clockwise on screen)
+--      or nil, "degenerate_polygon" / "invalid_numbers".
 function polygon.normalize(poly, eps, min_area)
   eps = eps or polygon.DEFAULT_EPS
   min_area = min_area or polygon.DEFAULT_MIN_AREA
@@ -103,6 +106,7 @@ function polygon.normalize(poly, eps, min_area)
 end
 
 -- True if positive-oriented and convex (every turn is a right turn on screen).
+-- Params: poly = vertex list; eps = allowed concavity, scaled by edge lengths.
 function polygon.is_convex(poly, eps)
   eps = eps or 1e-9
   local n = #poly
