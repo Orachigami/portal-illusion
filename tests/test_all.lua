@@ -1937,6 +1937,158 @@ test("crossing: with no cross_band the crossing back fires, and the jitter ends 
   cases.uninstall()
 end)
 
+-- ------------------------------------------------------------ J-5: the portal travels
+-- PLAN_CROSSING.md section J-5 is decided: the destination is not a second portal, it is this
+-- one moved by an offset the loop applies the frame the crossing is accepted.
+
+test("portal travel: an accepted crossing moves every point prop and re-anchors the state", function()
+  portal.clear_cache()
+  local fake, cam = cross_fake(portal_rect(500, 0, 0, 20, 15), PA)
+  portal.ensure_chain("PA_", portal.pool_for_points(4), UI)
+  local fired = 0
+  local o = popts("PA_", PA, { cross_mode = "aperture", cross_cooldown = 0,
+    portal_offset = { x = 100, y = 0, z = 0 }, on_cross = function() fired = fired + 1 end })
+  cam.x = 460
+  local r = portal.update(o)
+  check(r.portal_move == nil, "no crossing, so the portal stays where it is")
+  cam.x = 540
+  r = portal.update(o)
+  check(r.cross_fired == true and fired == 1, "the crossing is accepted")
+  check(r.portal_move ~= nil and r.portal_move.points == 4 and r.portal_move.verified == true,
+    "four props asked, four props read back")
+  near(r.portal_move.max_error, 0, 1e-12, "the fake engine gave the exact positions back")
+  near(r.portal_move.offset.x, 100, 1e-12, "the applied offset is reported as it was applied")
+  for k = 1, 4 do near(fake.objects[PA[k]].pos.x, 600, 1e-12, "point " .. k .. " is on the new plane") end
+  cam.x = 560
+  r = portal.update(o)
+  check(r.plane_step == nil and r.crossed_plane == false and r.cross_fired == false,
+    "the frame after a move cannot fire: the seam re-anchored its own state (G-1)")
+  near(math.abs(r.plane_distance), 40, 1e-9, "and the plane is measured where the props now are")
+  cam.x = 640
+  r = portal.update(o)
+  check(r.cross_fired == true and fired == 2 and r.portal_move.points == 4,
+    "a real step across the moved plane is a crossing like any other, and the portal travels again")
+  near(fake.objects[PA[1]].pos.x, 700, 1e-12, "the portal keeps walking with the player")
+  cases.uninstall()
+end)
+
+test("portal travel: the frame that travels is drawn from the plane the player passed through", function()
+  portal.clear_cache()
+  -- a rect lying ALONG the view axis, so the frame that crosses its plane still has points in
+  -- front of the camera: a portal head-on is always behind the camera on its own crossing frame,
+  -- which is why PLAN_CROSSING.md section J notes that the crossing frame usually cannot be drawn.
+  local pts = { { x = 400, y = 0, z = -150 }, { x = 900, y = 0, z = -150 },
+                { x = 900, y = 0, z = 150 }, { x = 400, y = 0, z = 150 } }
+  local fake, cam = cross_fake(pts, PA)
+  portal.ensure_chain("PA_", portal.pool_for_points(4), UI)
+  local moving = popts("PA_", PA, { cross_mode = "aperture", cross_cooldown = 0,
+    portal_offset = { x = 0, y = 100, z = 0 } })
+  cam.x, cam.y = 600, -10
+  portal.update(moving)
+  cam.y = 10
+  local crossed = portal.update(moving)
+  check(crossed.status == "ok" and crossed.cross_fired == true, "the crossing frame is drawable (" ..
+    tostring(crossed.code) .. ")")
+  local a = crossed.frames[1].params
+  check(fake.objects[PA[1]].pos.y == 100, "and the props moved by the offset after the solve")
+  -- the props are at y = 100 now; put them back and run the same two frames with the travel
+  -- switched off. Same camera path, same aperture, so the written shape must be identical: the
+  -- move happens after the solve, never instead of it.
+  place(fake, PA, pts)
+  local still = popts("PA_", PA, { cross_mode = "aperture", cross_cooldown = 0,
+    portal_offset = { x = 0, y = 100, z = 0 }, move_portal = false })
+  cam.y = -10
+  portal.update(still)
+  cam.y = 10
+  crossed = portal.update(still)
+  check(crossed.cross_fired == true and crossed.portal_move == nil,
+    "the teleport fires and the portal does not travel (the one-end portal)")
+  for k = 1, 4 do
+    near(fake.objects[PA[k]].pos.y, 0, 1e-12, "point " .. k .. " stayed at the plane you passed through")
+  end
+  local b = crossed.frames[1].params
+  near(a.XScale, b.XScale, 1e-12, "a portal that travels draws the shape it would have drawn")
+  near(a.XPositionOffset, b.XPositionOffset, 1e-12, "and in the same place on the screen")
+  cam.y = 5
+  local r = portal.update(still)
+  check(r.plane_step ~= nil, "without the move the state keeps its segment: 5 cm of step is measured")
+  cases.uninstall()
+end)
+
+test("portal travel: only the portal whose crossing fired moves, even on a frame the solver cannot draw", function()
+  portal.clear_cache()
+  local fake, cam = cross_fake(frustum_rect(100), PA)
+  for k, p in ipairs(frustum_rect(200)) do local o = fake.new("Point", PB[k]); o.pos = p end
+  portal.ensure_chain("PA_", portal.pool_for_points(4), UI)
+  portal.ensure_chain("PB_", portal.pool_for_points(4), UI)
+  local A, B = popts("PA_", PA, { name = "A" }), popts("PB_", PB, { name = "B" })
+  group({ A, B })                      -- frame 1: both anchor; the offset comes from the group
+  cam.x = 110
+  local out = group({ A, B }, { portal_offset = { x = 1200, y = 0, z = 0 } })
+  check(out.winner == "A" and out.portals[1].cross_fired == true, "A is the portal being passed through")
+  check(out.portals[1].code == "not_visible" and out.portals[1].portal_move ~= nil,
+    "the solve cannot draw that frame, and the portal travels anyway: a teleport is not a draw")
+  check(out.moved ~= nil and #out.moved == 1 and out.moved[1] == "A", "the summary names who travelled")
+  for k = 1, 4 do
+    near(fake.objects[PA[k]].pos.x, 1300, 1e-9, "A moved by the offset given at the group level")
+    near(fake.objects[PB[k]].pos.x, 200, 1e-9, "B lost the frame, so it did not move")
+  end
+  check(out.portals[2].portal_move == nil and out.portals[2].suppressed_by == "A",
+    "the loser reports no move and says who took the picture")
+  cases.uninstall()
+end)
+
+test("portal travel: the write is verified, and an engine that ignores it is reported, not assumed", function()
+  portal.clear_cache()
+  local fake, cam = cross_fake(portal_rect(500, 0, 0, 20, 15), PA)
+  portal.ensure_chain("PA_", portal.pool_for_points(4), UI)
+  local asked = {}
+  fake.api.wl_set_object_position = function(o, x, y, z) asked[o.name] = { x = x, y = y, z = z } end
+  local o = popts("PA_", PA, { cross_mode = "aperture", cross_cooldown = 0,
+    portal_offset = { x = 100, y = 0, z = 0 } })
+  cam.x = 460
+  portal.update(o)
+  cam.x = 540
+  local r = portal.update(o)
+  check(r.cross_fired == true and r.portal_move ~= nil, "the crossing fired, so the move was asked for")
+  check(r.portal_move.verified == false, "the read-back disagrees: the props are where they were")
+  near(r.portal_move.max_error, 100, 1e-9, "the result says by how much, in cm")
+  near(fake.objects[PA[1]].pos.x, 500, 1e-12, "nothing actually moved in the engine")
+  check(asked[PA[1]] ~= nil and math.abs(asked[PA[1]].x - 600) < 1e-12, "the write was still issued for every point")
+  check(r.portal_reanchored == true, "the state reanchors anyway: the seam cannot undo a partial move")
+  -- the frame after a move has no segment, so earn a second crossing the same way as before:
+  -- anchor, then cross. This time with verify = false, which must not pretend a check happened.
+  cam.x = 460
+  portal.update(o)
+  o.verify = false
+  cam.x = 540
+  r = portal.update(o)
+  check(r.cross_fired == true and r.portal_move ~= nil and r.portal_move.points == 4,
+    "the move was asked for again, four props")
+  check(r.portal_move.verified == nil and r.portal_move.max_error == nil and
+    r.portal_move.checked == false, "verify = false: nothing read back, so nothing claimed")
+  cases.uninstall()
+end)
+
+test("portal travel: an offset that is not a vector writes nothing at all", function()
+  portal.clear_cache()
+  local fake, cam = cross_fake(portal_rect(500, 0, 0, 20, 15), PA)
+  portal.ensure_chain("PA_", portal.pool_for_points(4), UI)
+  local o = popts("PA_", PA, { cross_mode = "aperture", cross_cooldown = 0, portal_offset = { x = 100 } })
+  cam.x = 460
+  portal.update(o)
+  cam.x = 540
+  local r = portal.update(o)
+  check(r.cross_fired == true, "the crossing itself is unaffected by the bad offset")
+  check(r.portal_move == nil and r.portal_move_error == "invalid_offset",
+    "the offset is refused before a single prop is touched")
+  near(fake.objects[PA[1]].pos.x, 500, 1e-12, "and the points are exactly where they were")
+  cam.x = 520
+  r = portal.update(o)
+  check(r.plane_step ~= nil, "the state is not re-anchored, because nothing moved")
+  cases.uninstall()
+end)
+
 -- ------------------------------------------------------------ report
 print(string.format("\npassed %d, failed %d", passed, failed))
 for i = 1, #failures do print("  FAIL " .. failures[i]) end

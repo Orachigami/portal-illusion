@@ -1772,6 +1772,57 @@ function portal.write_and_verify(obj, params)
   return true
 end
 
+-- The engine stores positions in single precision, so a written position comes back with
+-- about 1.2e-7 of the COORDINATE of error: one ulp at 1e5 cm is 0.008 cm. That is the floor the
+-- read-back of a point move is compared with - never an absolute epsilon, which would be either
+-- blind at 100 m or noisy at 1 cm (the same reasoning as main.plane_state's eps floor).
+local function pos_tol(p)
+  return 4 * main.FLOAT_EPS * math.max(math.abs(p.x), math.abs(p.y), math.abs(p.z), 1)
+end
+
+-- J-5, the destination: the portal TRAVELS (PLAN_CROSSING.md section J-5).
+-- Adds the world vector `offset` (cm) to every point prop, so the aperture keeps its shape,
+-- its size and its normal and only its PLACE changes - which is why the offset is a vector and
+-- not a distance. Every prop is resolved AND read BEFORE the first write, so a name that cannot
+-- be found, or a position that cannot be read, leaves every point exactly where it was.
+-- Writes are read back unless opts.verify = false; the result says how many points moved,
+-- whether the read-back agreed, and the worst gap.
+-- opts = { points_parent?, verify? }. Returns { points, offset, verified, max_error } | nil, e.
+function portal.move_points(names, offset, opts)
+  local off = vector.to3(offset)   -- nil unless all three components are finite numbers
+  if not off then
+    return err("invalid_offset", "portal_offset must be finite numbers")
+  end
+  local props, from = {}, {}
+  for i = 1, #names do
+    local o = portal.find_point(names[i], opts)
+    if not o then return err("invalid_points", "point '" .. tostring(names[i]) .. "' not found") end
+    local p = vector.to3(wl_get_object_position(o))
+    if not p then return err("invalid_points", "cannot read the position of '" .. names[i] .. "'") end
+    props[i], from[i] = o, p
+  end
+  local moved, max_err, verified = 0, 0, true
+  local check = opts.verify ~= false
+  for i = 1, #names do
+    local to = vector.add3(from[i], off)
+    wl_set_object_position(props[i], to.x, to.y, to.z)
+    moved = moved + 1
+    if check then
+      local back = wl_get_object_position(props[i])
+      local e = math.huge
+      if back then
+        e = math.max(math.abs(back.x - to.x), math.abs(back.y - to.y), math.abs(back.z - to.z))
+      end
+      if e > pos_tol(to) then verified = false end
+      if e < math.huge and e > max_err then max_err = e end
+    end
+  end
+  -- opts.verify = false says do not read back, so the answer must not claim a verification:
+  -- those two keys are simply absent, and points + offset still say what was asked for.
+  if not check then return { points = moved, offset = off, checked = false } end
+  return { points = moved, offset = off, verified = verified, max_error = max_err }
+end
+
 -- Finds `name` below `layer` or spawns it (spawned props start at the root;
 -- the caller parents them). Returns obj, spawned.
 local function get_or_spawn(prop, name, layer)
@@ -2461,6 +2512,25 @@ local function finish_portal(rec, active, ambiguous, winner_name)
     if rec.cross and rec.cross.crossed and opts.on_plane_cross then opts.on_plane_cross(rec.cross) end
     if fired and opts.on_cross then opts.on_cross(rec.cross) end
   end
+  -- J-5: the portal moves. Only a crossing that was ACCEPTED travels, so a portal that lost the
+  -- frame (J-3) never moves and neither does a candidate whose teleport was refused by a near
+  -- tie (J-1). It runs after the callbacks, so the caller has teleported the player before the
+  -- props jump, and before anything else this frame returns. The state re-anchors because the
+  -- SEAM moved the plane itself: no next frame may measure an old camera against a new plane
+  -- (PLAN_CROSSING.md section G-1 - here that rule is the seam's business, not the caller's).
+  local move
+  if fired and opts.portal_offset and opts.move_portal ~= false then
+    local mv, me = portal.move_points(rec.names, opts.portal_offset, opts)
+    if mv then
+      move = mv
+      st.prev_camera, st.last_sign = nil, 0
+      st.band_side, st.band_reach = 0, 0
+      result.portal_move, result.portal_reanchored = mv, true
+    else
+      result.portal_move_error = me.code
+      result.portal_move_message = me.message
+    end
+  end
   if result.status ~= "ok" then
     if not active then
       -- nothing to draw for a portal that does not own the picture, and nothing to write:
@@ -2519,6 +2589,7 @@ local function finish_portal(rec, active, ambiguous, winner_name)
       local f = fail("commit", info)
       f.point_names = rec.names
       fields(f)
+      if move then f.portal_move = move end
       return f
     end
     result.committed_boxes = info.boxes
@@ -2528,6 +2599,7 @@ local function finish_portal(rec, active, ambiguous, winner_name)
       local f = fail("apply", ae)
       f.point_names = rec.names
       fields(f)
+      if move then f.portal_move = move end
       return f
     end
   end
@@ -2632,6 +2704,12 @@ local function run_all(input)
     if not ok then res = fail("engine", { code = "engine_error", message = tostring(res) }) end
     out.portals[i] = res
     if not active then out.hidden_by[#out.hidden_by + 1] = recs[i].name end
+    -- J-5: which portal's props actually moved this frame. More than one name is possible
+    -- (a portal that covers nothing is active too), so this is a list, never a single name.
+    if res.portal_move then
+      out.moved = out.moved or {}
+      out.moved[#out.moved + 1] = recs[i].name
+    end
   end
   out.winner, out.winner_key, out.depth = winner and winner.name, winner and winner.key,
     winner and winner.depth
@@ -2657,6 +2735,22 @@ end
 --                                      crossing is suppressed and the state re-anchors from
 --                                      this camera (measuring an old camera against a plane
 --                                      that moved is meaningless - PLAN_CROSSING.md section G)
+--   portal_offset = {x,y,z},           cm. The portal TRAVELS: when a crossing is ACCEPTED, this
+--                                      world vector is added to the position of EVERY point prop,
+--                                      so the aperture keeps its shape, size and normal and only
+--                                      its place changes (PLAN_CROSSING.md section J-5, the
+--                                      destination: move the portal, do not spawn one). It moves
+--                                      only for the portal whose crossing fired, AFTER the callbacks
+--                                      (the caller has teleported the player by then), and the
+--                                      crossing state re-anchors on the spot: the seam moved the
+--                                      plane, so no next frame may measure an old camera against
+--                                      it. Reported as result.portal_move = {points, offset,
+--                                      verified, max_error}; with it the caller must NOT pass
+--                                      portal_moved = true on the next frame (that costs a
+--                                      second dead frame).
+--   move_portal = true,                the toggle for portal_offset: false keeps the portal where
+--                                      it is - the one-end portal. The vector stays configured, so
+--                                      flipping the switch does not mean recomputing it.
 --   max_step     = cm,                 a step above this is a teleport: no crossing for a
 --                                      segment that spans one (PLAN_CROSSING.md section J). Default
 --                                      4 * portal_size; false turns the rule off, the result

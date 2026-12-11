@@ -140,3 +140,33 @@ flip between the two directions (I-1: reported, never filtered). One caveat the 
 band deeper than the teleport's landing depth makes that portal one-way, so the default stays 0.
 Nothing was executed in the game. I-4 (opts.player_position) is not implemented: whether the camera
 is the player in your setup is a live question, and update_all reads one camera for the whole group.
+
+
+# 2026-12-11 15:35 (+01:00) OFFLINE Lua 5.3 - portal travel pass (PLAN_CROSSING.md batch F)
+## tests/test_all.lua (default)
+passed 9077, failed 0
+## tests/sandbox_check.lua
+sandbox check passed
+## tools/build_bundle.lua
+dist/game_bundle.lua 147332 bytes
+Five new tests, 47 checks, for the destination decided as a portal that moves. One portal with a
+40x30 aperture: the accepted crossing writes every point prop 100 cm along the offset, the frame
+after it has no segment at all (plane_step nil, crossed_plane false) because the seam re-anchored
+its own state, and plane_distance is then measured against the plane where the props ARE. A rect
+lying along the view axis, so the crossing frame is still drawable, compares the written box
+params with the travel on and off: identical, which is what proves the move happens after the
+solve and never instead of it. Two portals in one group with portal_offset given at group level:
+the portal being passed through travels, the loser does not, update_all reports moved = { "A" },
+and the move happens on a frame the solver answers not_visible for, because a teleport is not a
+draw. Then the three honesty paths: a fake setter that ignores the write gives verified = false
+with max_error = 100 and the props unmoved, the same crossing asked for with verify = false answers
+checked = false with neither verified nor max_error, because nothing was read back, and
+portal_offset = { x = 100 } (no y, no z) writes
+nothing at all and answers portal_move_error = "invalid_offset" without re-anchoring. The fake
+engine grew wl_get_object_position / wl_set_object_position, the first position writes the seam
+has ever made to props the caller owns.
+Nothing was executed in the game. One live question this batch touches changes shape rather
+than closing: whether wl_get_camera_position returns the post-teleport position in the same frame
+no longer gates correctness, because after a seam move the next frame has no segment to measure,
+so what it decides is how many frames of the illusion the re-anchor costs, not whether a phantom
+crossing can fire.

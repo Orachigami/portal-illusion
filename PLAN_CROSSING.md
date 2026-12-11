@@ -1,4 +1,4 @@
-# Portal crossing plan (batches A, B, C, D and E executed - I-4 and J-5 still your decision)
+# Portal crossing plan (batches A to F executed - I-4 and J-5 both decided by you)
 
 Goal: a teleport fires only when the camera really passes through the portal
 aperture. Today's "cross on plane" trigger also fires when the camera crosses
@@ -87,7 +87,7 @@ Unified view of the user's two scenarios: **coverage is an arm condition, the st
 | 11 | two portals, overlapping | `prev_camera` is per call, but the sign state must be per portal; both can match | per-portal state keyed by layer + prefix (D-4); if more than one candidate, nearest `t` wins or refuse |
 | 12 | one-way portal | `crossed` is direction-agnostic and the normal's sign depends on `cyclic_order` | report `front_to_back` and the normal, do NOT filter - the caller picks the side (D-5) |
 | 13 | points invalid that frame | `plane_state` returns nil, silently no crossing | unchanged; expose `plane_state = nil` in the result so the caller can tell "no geometry" from "no crossing" |
-| 14 | the portal is moved to the destination after a teleport | `plane_state` measures progress in the portal's frame: the camera parks in the eps band, `crossed` never true again (see § G) | `opts.portal_moved = true` re-anchors the state and suppresses that frame (G-1) |
+| 14 | the portal is moved to the destination after a teleport | `plane_state` measures progress in the portal's frame: the camera parks in the eps band, `crossed` never true again (see § G) | `opts.portal_moved = true` re-anchors the state and suppresses that frame (G-1); with `opts.portal_offset` the SEAM moves the props itself and re-anchors without being told (batch F, § J-5) |
 | 15 | a new portal is created at the destination | the new portal has no `prev_camera` / `last_sign`, so its first frame is undefined | a brand new portal must NOT fire a crossing on its first frame (G-1) |
 | 16 | teleport storm once the portal follows the player | geometric condition re-satisfies every frame | two-part predicate `cross_candidate AND side == A` + hard bound N per frame, then `cross_storm` (G-2) |
 | 17 | real world leaks along the aperture edge for one frame on each side of the teleport | `fills_screen` is a razor-thin area test (main.lua:26, 136) | hysteresis + COMMIT writing `IDENTITY_PARAMS` into every pool box (§ H) |
@@ -169,7 +169,10 @@ trigger.
 - **G-1: the teleport must re-anchor state, not inherit it.** `opts.portal_moved = true`
   on the frame where the points were moved: suppress the crossing for that frame, discard
   `last_sign` / `prev_distance`, re-anchor from the current camera. The `plane_moved`
-  field from § D only WARNS; a warning does not stop a loop.
+  field from § D only WARNS; a warning does not stop a loop. Batch F: when the SEAM moves
+  the props (`opts.portal_offset`), it re-anchors on the spot instead of asking - the caller
+  cannot be trusted to know the seam moved anything, and passing `portal_moved = true`
+  afterwards only costs a second dead frame.
 - **G-2: mode is the authority, geometry is the trigger.** A delay does not prevent the
   storm - the two-part predicate does: `cross_candidate AND side == A`. After the teleport
   `side = B`, so the same geometry firing again is not a trigger at all. Keep the 1-frame
@@ -182,7 +185,9 @@ trigger.
 - **Move beats spawn.** Repositioning the existing point props is cheaper than spawning a
   destination portal, and prop creation is the heavy task (the same argument that settled
   the box pool). If several portals are needed at once, pool the portal props the way the
-  boxes are pooled rather than spawning per teleport.
+  boxes are pooled rather than spawning per teleport. **This is what batch F shipped** (§ J-5
+  decided the same way): the destination is the same portal moved by `portal_offset`, and
+  nothing in the seam spawns a portal per teleport.
 
 ## H. Fullscreen teleport: latch with a commit band, not a delay
 
@@ -223,8 +228,8 @@ Your tradeoff is real, and the leak you describe has a specific cause:
 ## I. Backward motion: teleport back with the exact inverse
 
 **Executed (batch E, 2026-12-11 +01:00, offline only - no game test):** I-1 and I-3 are
-in the seam, I-2 stays a caller rule, and I-4 is still open because it needs the live
-answer to "(a) or (b)?".
+in the seam, I-2 stays a caller rule, and I-4 is CLOSED by your decision (batch F) - see its
+own entry below.
 
 - **I-1 done:** the plane test stays symmetric and `portal.update` reports
   `result.cross_front_to_back` (nil on a frame whose segment did not pass the plane). No
@@ -255,16 +260,19 @@ answer to "(a) or (b)?".
     has first walked that deep away from the plane. `cross_reach` is reported so the depth you
     are actually getting is visible. This is the other reason the default is 0: it is the landing
     depth, and only you know it.
-- **I-4 open:** unchanged, and it cannot be settled offline. If the camera is not the player
-  then `portal.read_camera()` sees no motion at all and no crossing event exists to fix;
-  `opts.player_position` would be the lever, and it is NOT implemented here because
-  implementing it before knowing which reading is true would put a wrong position into
-  `plane_state` for the whole group - `update_all` reads one camera for every portal, so a
-  per-portal player position is a different shape of input, not a one-line option.
-  Fact for whichever reading turns out true: `portal.read_camera()` reads only
-  `wl_get_camera_position()` (portal.lua:188-194), so under (a) a player who moves backwards
-  while the camera does not move produces NO crossing event at all - there is nothing in the
-  current input to correct.
+- **I-4 closed by decision (you, batch F):** "camera position is superior. Only camera allows
+  us to determine conditions of teleportation." So the seam has ONE position input and every
+  crossing verdict is that position's verdict: `opts.player_position` is not coming. The
+  reasoning that survives the decision is worth keeping - a second current position would let
+  a crossing fire for a body the seam cannot see, and `update_all` reads ONE camera for the
+  whole group, so a per-portal player position is a different shape of input, not an option
+  line. If in-game the camera ever lags the player, the crossing lags with it, and the lever
+  is the caller's `opts.prev_camera` (an EARLIER position, which the state already accepts)
+  rather than a second current one.
+  Fact that stays true either way: `portal.read_camera()` reads only
+  `wl_get_camera_position()` (portal.lua:193-199), so a player who moves while the camera
+  does not produces NO crossing event at all - under this decision that is not a bug to fix,
+  it is the definition: no camera motion, no teleport.
 
 | 19 | a teleport jumps the camera: the segment prev -> now spans the world | a crossing can fire for EVERY portal whose plane lies between the old and the new camera position, including portals nowhere near either | a teleport invalidates plane state for ALL portals; `step > max_step` means NO crossing that frame (§ J) |
 | 20 | two portals are both fullscreen at the same moment | both write their own chain; which image you see is the engine's layer order, not depth | per-frame arbitration: nearest strictly-in-front wins, losers get `set_chain_visible(false)` (§ J) |
@@ -328,11 +336,32 @@ is a per-portal condition and has no global meaning.
 - **J-4: ownership hysteresis.** The winner is sticky until the depth gap exceeds
   `opts.arbitrate_band`; otherwise two close portals alternate ownership frame by
   frame and the images flicker.
-- **J-5: undecided-destination note.** You have not decided whether the destination
-  gets a new portal or the current one moves. Both paths are covered here (G-1 for a
-  moved portal, J-1/J-3 for an additional one), so nothing in this plan forces the
-  choice. If several portals can exist at once, the portal PROPS deserve the same pool
-  argument as the boxes: reposition them, do not spawn per teleport.
+- **J-5 decided and executed (batch F, offline only): the portal MOVES.** "It is better to
+  move the portal. Introduce a new argument for offset when conditions are met, then apply that
+  offset vector to all portal points. However this functionality must be toggleable in case
+  the user will want a one end portal." So: `opts.portal_offset = {x,y,z}` (cm) applied to
+  EVERY point prop by `wl_set_object_position`, on the frame whose crossing was ACCEPTED, and
+  `opts.move_portal = false` as the switch that keeps a one-end portal while the vector stays
+  configured. "When conditions are met" = the accepted crossing, so the move is gated by
+  everything that gates the teleport: `cross_mode`, the state (cooldown, `step_span`, `cross_band`,
+  `storm`) and ownership (J-1's near tie and J-3's loser never move). Three consequences the
+  original note did not state, all tested:
+  - **the offset is a VECTOR, not a distance**: translating every point keeps the aperture's
+    shape, size and NORMAL and changes only its PLACE, which is what a destination is.
+  - **the seam moved the plane, so the seam re-anchors** (G-1 was the caller's rule; here it
+    is the seam's own business). Without it the next frame would measure a pre-teleport camera
+    against the new plane, and a teleport shorter than `max_step` = 4 x portal_size would fire a
+    PHANTOM crossing on the plane that just moved. `portal_moved` must therefore NOT be passed
+    by the caller on the frame after a seam move: it costs a second dead frame.
+  - **the move happens AFTER the callbacks and AFTER the solve**, so the caller's teleport is
+    already issued and the frame still draws the portal the player passed through (the props
+    are the solve's INPUT, read at the top of the frame; the box chain is not parented to them,
+    so moving points moves nothing that is drawn).
+  - the move is a WRITE the seam makes to props the CALLER owns, so it is verified by read-back
+    at the float32 floor (`4e-7 x |coordinate|`); a disagreement is reported
+    (`portal_move.verified = false`, `max_error` in cm) and never rolled back, because the seam
+    cannot undo a move it did not make. A `portal_offset` that is not three finite numbers is
+    refused BEFORE any prop is touched.
 
 ## E. Files to touch
 
@@ -342,7 +371,11 @@ is a per-portal condition and has no global meaning.
 - **src/portal.lua**: per-portal state, `cross_mode`, edge callbacks, updated
   header doc for the option list and the callbacks. **Done (batches B and C)**, and
   batch E added `cross_band` to the same state entry (`band_side`, `band_reach`) plus
-  `cross_front_to_back` in the result.
+  `cross_front_to_back` in the result. Batch F added `portal.move_points` and, with it,
+  the seam's first write to a prop the CALLER owns: `wl_set_object_position` (the
+  engine-doc pair `wl_get_object_position` / `wl_set_object_position`, both also taking a
+  Vector). Reading the points was always there; writing them is new surface, which is why the
+  move is verified by read-back like every other write in this file.
 - **src/portal.lua (arbitration)**: ownership is GLOBAL per frame, so a per-portal
   `portal.update` call cannot decide it. Decision: add `portal.update_all({ portals =
   {...} })` that runs the cheap test first (plane + coverage only, no box writes) for
@@ -422,6 +455,23 @@ bound is the only thing left holding it. Item 16 of this list (three round trips
 1e-6) is NOT in the suite: the round trip is the CALLER's arithmetic, not the seam's -
 `portal` does not teleport and does not keep the caller's offset, so a test for it would
 test the test. Item 17 (`opts.player_position`) is unimplemented, on purpose: see § I-4.
+
+**Batch F status:** the portal travels, 5 tests, 26 checks. One portal with a 40x30 aperture
+crossed at 100 cm of offset proves the four props land on the new plane, that the frame AFTER
+a move has no segment (`plane_step` nil, `crossed` false) because the seam re-anchored itself,
+and that `plane_distance` is then measured against the plane where the props ARE. A rect lying
+ALONG the view axis (so the crossing frame is still drawable, which a head-on portal is not)
+compares the written box params with the travel on and off: identical, so the move never
+replaces the solve. Two portals in one group with the offset given at GROUP level: the portal
+being passed through travels, the loser does not, `update_all` reports `moved = { "A" }`, and
+the travelling happens on a frame the solver answers `not_visible` for - a teleport is not a
+draw. Then the two honesty paths: a fake setter that ignores the write gives `verified = false`
+with `max_error = 100` and the props unmoved, and `portal_offset = { x = 100 }` (no y, no z)
+writes nothing and says `portal_move_error = "invalid_offset"` without re-anchoring. Item 12
+of this list (a portal that follows the player every frame) is now the NORMAL case rather than
+a corner: the seam re-anchors on the frame it moves, so `crossed` cannot be true on the next
+frame; the standalone test for it is still not written, and the live question that decides
+how much of a lag it costs is § D's, below.
 2. cross through the polygon, camera facing it, far away -> fires with
    `inside = true`, `coverage.covers_viewport = false` (so strict mode does NOT
    fire; assert the mode difference explicitly).

@@ -178,6 +178,9 @@ r.cross_front_to_back  which way the segment passed the plane, on a frame whose 
                   crossed it (nil otherwise) - the direction, reported and never filtered
 r.cross_reach     cm: how deep the camera got on the side a fire left it on, reported when
                   the reverse band refused the crossing (see § 5)
+r.portal_move     the portal travelled this frame: { points, offset, verified, max_error } (§ 5)
+r.portal_reanchored  the SEAM moved the plane, so the crossing state re-anchored on the spot
+r.portal_move_error  the offset was refused and no prop was touched
 r.fullscreen_committed  the latch is closed, so the chain is held at identity (§ 4)
 r.committed_boxes  pool boxes written with IDENTITY_PARAMS this frame
 r.covers_screen   this portal covers the whole screen from the CURRENT camera and is in front
@@ -417,6 +420,26 @@ accepted crossing per pass:
   and backward to side A. The reverse teleport should then be the NEGATED offset the caller
   stored for the forward one, not a fresh computation: recomputing it while the portal has
   also moved drifts the player a little each round trip.
+- The portal can TRAVEL. `portal_offset = {x, y, z}` (cm) is added to the position of every
+  point prop on the frame whose crossing was ACCEPTED, and the result answers `portal_move =
+  { points, offset, verified, max_error }`. That is the destination decided: the portal moves,
+  nothing is spawned per teleport. The offset is a WORLD vector, so the aperture keeps its shape,
+  size and normal and only its place changes - which is why it is a vector and not a distance.
+  The move is gated by everything that gates the teleport, so a portal that lost the frame, a
+  candidate refused by a near tie, and a crossing the state suppressed all leave the props alone;
+  it runs AFTER the callbacks, so the caller has teleported the player before the props jump, and
+  after the solve, so the frame still draws the portal you passed through. `move_portal = false`
+  is the switch: the vector stays configured, the portal stays where it is, and it is a ONE-END
+  portal. Because the SEAM moved the plane it re-anchors the crossing state itself
+  (`portal_reanchored = true`) - the next frame has no segment and cannot fire, so do NOT also
+  pass `portal_moved = true` on it, and the reverse band restarts at the destination. The write
+  is read back at the single-precision floor: `verified = false` with `max_error` in cm means
+  the engine did not give the position back, and the move is reported, never rolled back. With
+  `verify = false` nothing is read back, and `portal_move` carries `checked = false` in place of
+  `verified`. A
+  `portal_offset` that is not three finite numbers is refused before any prop is touched
+  (`portal_move_error = "invalid_offset"`). The cost is one write and one read-back per point, on
+  the crossing frame only, and no prop spawn at all.
 - `prev_camera` is now an OVERRIDE of what the loop remembers; `portal.reset_plane(prefix)`
   drops the state, and the frame after it cannot fire — that is the price of re-anchoring.
 - `on_fullscreen` fires on the ENTER edge only and `on_fullscreen_exit` on the EXIT edge,
@@ -634,6 +657,8 @@ options = {
 | `keep_visible_behind` | `false` | do not hide the chain when all points are behind |
 | `prev_camera` | — | overrides the position portal.update remembers (see § 5) |
 | `portal_moved` | `false` | the frame in which you moved the point props: no crossing, the state re-anchors |
+| `portal_offset` | — | `{x,y,z}` cm added to every point prop on the frame whose crossing was accepted: the portal travels, and the state re-anchors by itself (§ 5) |
+| `move_portal` | `true` | the switch for `portal_offset`: `false` leaves the portal in place, the one-end portal, with the vector still configured |
 | `reanchor` | `false` | the frame right after a PLAYER teleport: the stored position is dropped, and in a `portal.update_all` group this applies to every portal |
 | `name` | the state key | the name arbitration reports for this portal (`suppressed_by`, `hidden_by`, `winner`) |
 | `camera` / `viewport` | — | an override; `portal.update_all` reads them once for the whole group |

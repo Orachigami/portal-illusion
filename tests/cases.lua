@@ -256,6 +256,14 @@ function cases.fake_engine()
     return nil
   end
   function api.wl_is_object_valid(o) return o ~= nil and not o.deleted end
+  -- positions: the game keeps them in single precision, so a test can install a lossier
+  -- mock over this one (cross_fake does) to check what the loop reports when the
+  -- read-back differs from the write
+  function api.wl_get_object_position(o) return o.pos end
+  function api.wl_set_object_position(o, x, y, z)
+    o.pos = { x = x, y = y, z = z }
+    fake.writes = fake.writes + 1
+  end
   function api.wl_editor_spawn_prop(prop, name)
     if fake.quota <= 0 then return nil end
     fake.quota = fake.quota - 1

@@ -203,7 +203,11 @@ back, and stops on the first mismatch.
       segment passed the plane (reported, never filtered), and `cross_band = 50` refuses a crossing BACK
       over the same plane until the camera has been that many cm past it (`cross_suppressed = "cross_band"`,
       `cross_reach` says how deep it got) - the lever for the jitter when you stand at the boundary after
-      a teleport. `on_fullscreen` now fires once when the image
+      a teleport. The destination is the SAME portal, moved: `portal_offset = {x,y,z}` (cm) is added to
+      the position of every point prop on the frame whose crossing was ACCEPTED (`result.portal_move =
+      {points, offset, verified, max_error}`), the seam re-anchors that portal's state itself (so do
+      not pass `portal_moved = true` on the next frame), and `move_portal = false` keeps the portal
+      where it is - the one-end portal. `on_fullscreen` now fires once when the image
       STARTS covering the screen and `on_fullscreen_exit` when it stops, so one pass cannot teleport you again
       on the next frame. `WF.main.cross_test` is the same test for a caller that keeps its own state
       (DOCUMENTATION.md section 5).

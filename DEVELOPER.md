@@ -299,6 +299,11 @@ Engine errors are Lua errors; `portal.update` catches them as `engine_error`.
   inside the band refuses the teleport) → `finish_portal` (the state rules, the fullscreen edge,
   then the write — or the single visibility call for a loser). `portal.update` is measure + finish
   with that portal as the owner, so nothing changes for a caller with one portal.
+  Since batch F the frame ends with one more step: after the callbacks, `portal.move_points`
+  (J-5, the destination) writes the point props when the crossing was ACCEPTED, and the state
+  re-anchors there and then - the seam moved the plane, so no next frame may measure an old
+  camera against a new one. `move_portal = false` skips it entirely (the one-end portal), and
+  an offset that is not three finite numbers writes nothing at all.
   `crossing_read` is the read-only half of the crossing decision (side, candidate, state
   suppression), because arbitration has to know which portal the player is passing through before
   it can say who owns the picture; `accept_cross` recomputes the same values and advances the
@@ -346,11 +351,27 @@ Object/UI (`portal.lua`): `wl_get_object`, `wl_get_object_below`,
 `wl_get/set_object_float_option`, `wl_get/set_object_integer_option`,
 `wl_set_object_string_option`, `wl_set_object_bool_option`,
 `wl_set_object_color_option`, `wl_make_color`, `wl_set_object_visibility`,
+`wl_get_object_position`, `wl_set_object_position`,
 `wl_get_screen_width`, `wl_get_screen_height`, `wl_get_ui_scale`,
 `wl_get_camera_position`, `wl_get_camera_rotation`.
 No vector functions: `vector.lua` is pure Lua, so no `wl_make_vector` /
 `wl_vector_*` name appears anywhere in `src/` — after the 2026-12-10 refactor
 the only `wl_*` calls in the library are the object/UI ones above.
+The position pair deserves its own line because of what it changed: `wl_get_object_position`
+is what `portal.read_points` reads every frame, and `wl_set_object_position` is new since
+batch F — the seam now writes props the CALLER owns, on the frame a crossing is accepted
+(`portal.move_points`, portal.lua:257-299)
+. The official docs also give both a Vector overload
+(`wl_set_object_position(obj, vector)`, `wl_get_object_position(obj [, attachment])`); that
+overload is docs-only here, never called, because the scalar form is what the code already
+reads back. Writing a caller's prop is why the move is verified by read-back at the single-precision
+floor (`pos_tol` = 4 × `main.FLOAT_EPS` × |coordinate|) rather than trusted.
+Both calls are used in the same world space `portal.read_points` reads, which matters for a portal
+whose points hang under `opts.points_parent`: a world write plus a world read is consistent whatever
+the parent's own transform is. `wl_set_object_local_position` (and the Vector overloads of both
+position calls) exist in the game docs and are deliberately not used. The cost of a move is one
+write plus one read-back per point, on the crossing frame only, and no spawn at all — which is the
+whole argument for moving the portal instead of building one at the destination.
 
 Facts verified live: `wl_get_camera_rotation` returns `(roll, pitch, yaw)` in
 `(x, y, z)`; alignment integers 0/1/2/3 = Left/Center/Right/Fill; boxes clip
