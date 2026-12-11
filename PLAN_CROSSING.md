@@ -1,4 +1,4 @@
-# Portal crossing plan (batches A, B and C executed - D, the arbitration pass, pending)
+# Portal crossing plan (batches A, B, C and D executed - J-5, the destination, still your decision)
 
 Goal: a teleport fires only when the camera really passes through the portal
 aperture. Today's "cross on plane" trigger also fires when the camera crosses
@@ -249,14 +249,27 @@ Your tradeoff is real, and the leak you describe has a specific cause:
 
 ## J. Two portals on the same screen (the case you described)
 
-**Partly executed (batch B):** J-0, the likely cause of the original false trigger, is
-half done - the loop re-anchors `prev_camera` every frame (so the frame after a
-teleport is measured from the NEW position, not from the old one), and a step above
-`max_step` refuses the crossing outright (`cross_suppressed = "step_span"`, `plane_step`
-reported either way). J-1..J-4 - the `portal.update_all({portals = {…}})` pass that picks
-the nearest strictly-in-front winner, hides the losers, fires only the winner's callbacks,
-and holds the ownership band - are batch D. J-5, what the destination becomes, stays
-undecided by your own instruction.
+**Executed (batch D, 2026-12-11 11:20 +01:00, offline only - no game test):** J-0..J-4 are now in
+`portal.update_all`. J-0 was already half done in batch B (the loop re-anchors `prev_camera` every
+frame and a step above `max_step` refuses the crossing, `cross_suppressed = "step_span"`); batch D
+added `reanchor = true`, which applies the gate to EVERY portal of the group. J-5, what the
+destination becomes, stays undecided by your own instruction. Three things the plan did not say came
+out of writing the pass:
+
+- **J-1 is two decisions, not one.** Inside the band the picture is still decided - the recorded
+  owner draws - and only the teleport is refused for every candidate. Stickiness (J-4) protects the
+  picture from flicker; ambiguity refuses a guess about which aperture the player would pass
+  through. A frame can have both a winner and an ambiguity.
+- **The crossing frame belongs to the portal being crossed**, whatever its coverage measures: on
+  that frame the camera is already past its plane, so coverage cannot see it, and a covering portal
+  elsewhere would otherwise take the frame on exactly the frame the crossing fires.
+- **J-2 is one visibility call, not a write, and only for candidates.** A portal that covers nothing
+  draws its own shape, which is what a window is; a portal that has never drawn has no chain to
+  hide and reports `hidden = false`.
+
+The live question J-2 still carries: whether `wl_set_object_visible` takes effect in the frame it is
+written. If it lands one frame later, a loser can still be seen for that frame, and the arbitration
+pass would have to hold its boxes at identity as well.
 
 Scenario as stated: the fullscreen trigger fires, the teleport happens, and another
 portal is ALSO fullscreen at that moment, so the image shown comes from the wrong
@@ -312,6 +325,12 @@ is a per-portal condition and has no global meaning.
   Doing it after each `portal.update` instead would let both draw for one frame. Cost note:
   one extra projection per extra portal per frame; unchanged for a single portal, so
   `opts.arbitrate` defaults to true only when more than one portal is registered.
+  **Done (batch D)** as three halves: `measure_portal` (read and solve, no callback and no write),
+  `arbitrate` (nearest candidate, sticky band), `finish_portal` (state rules, edge, then the write -
+  or the hide). `crossing_read` is the read-only half of the crossing decision, so arbitration can see
+  which portal the player is passing through before it decides who owns the picture; `accept_cross`
+  recomputes the same values and advances the state.
+
 - **Open live question**: whether `wl_set_object_visible` (via `set_chain_visible`)
   takes effect in the frame it is written, or only the next one. If it is next-frame,
   arbitration needs the loser's boxes forced to `IDENTITY_PARAMS` as well, so the
@@ -356,6 +375,16 @@ hysteresis testable frame by frame: ENTER at 1.0, HOLD at 0.997 (where `fills_sc
 says FALSE - the point of the band), EXIT at 0.99, NO re-entry at 0.998, ENTER at 0.9995. The
 commit tests assert every pool box AND the render target read back as `IDENTITY_PARAMS` while
 the solve asks for a box that is measurably not identity, then `uncommit` and the write-back.
+
+**Batch D status:** the arbitration pass, 7 tests, 53 checks. Both portals share one fake engine
+and are rectangles exactly the frustum size at their own depth, so coverage is 1.0 for both and the
+only difference between them is depth: the winner, the loser hidden in the same frame, the near tie
+inside `arbitrate_band`, the sticky owner, and J-0 across the whole group. Two things had to be
+decided while writing them: a portal that covers nothing is NOT a candidate - a window must keep
+drawing its own shape - and the portal being crossed owns the crossing frame even though it cannot
+be measured as covering it, because on that frame the camera is already past its plane. A portal
+that has never drawn has no chain, so `set_chain_visible` reports false honestly instead of
+pretending it hid something.
 
 1. cross the plane 5 portal-widths outside the polygon -> no crossing fires.
 2. cross through the polygon, camera facing it, far away -> fires with

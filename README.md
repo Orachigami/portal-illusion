@@ -21,7 +21,7 @@ src/polygon.lua         normalize, convexity, half-planes, containment, border e
 src/projection.lua      camera basis, perspective/orthographic, clipping, divide, pixels
 src/parallelogram.lua   polygon -> strips -> paired parallelograms
 src/frame_solver.lua    parallelograms -> relative transforms -> 7 UI options
-src/portal.lua          the only module that calls wl_* functions: box pool + the per-frame loop (portal.update, on_cross)
+src/portal.lua          the only module that calls wl_* functions: box pool + the per-frame loop (portal.update, portal.update_all, on_cross)
 src/main.lua            geometry only: solve / reconstruct / restore_image / validate_result / plane_state / cross_test
 tests/test_all.lua      automated tests (projection, geometry, transforms, portal chain on a fake engine)
 tests/cases.lua         deterministic random scenes, named scenes, fake engine
@@ -212,6 +212,14 @@ back, and stops on the first mismatch.
       the frame is still MEASURED, only not drawn. `WF.portal.uncommit("PRJ_")` writes the
       real shape on the next frame, and a COMMITTED chain is never hidden by a frame whose
       points are all behind the camera.
+    - **Which portal owns the screen:** with several portals, `WF.portal.update_all{ portals = { ... } }`
+      measures every portal before anything is drawn. Only a portal that covers the whole screen from
+      the current camera and is strictly in front can win; the nearest one does, and ownership stays
+      with the recorded owner until another is nearer by more than `arbitrate_band` (20 cm), so two
+      close portals cannot flicker. A tie inside the band decides the picture but refuses the teleport
+      (`ambiguous_portal`). Only the winner's callbacks run; a loser is hidden with one visibility call
+      and reports `suppressed_by`. A portal that covers nothing draws its own shape, and a portal
+      behind the camera never wins.
 3. **Spawn quota:** the game spawns only about 3 new props per executed chunk. If the result is
    `spawn_quota`, run the same call again; existing objects are reused. A first run with many points (or after the
    layer was deleted) may need a few frames.

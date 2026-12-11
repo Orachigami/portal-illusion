@@ -1668,6 +1668,205 @@ test("loop: a COMMITTED chain is not hidden by a frame the solver cannot draw", 
   cases.uninstall()
 end)
 
+-- Batch D: the arbitration pass, PLAN_CROSSING.md section J. Two portals that both cover the
+-- screen from the same camera cannot both answer for it, so the frame has to measure all of them
+-- before anything is drawn. The rects below are exactly the frustum size at their own depth, so
+-- each covers the whole viewport: the only difference between two of them is depth.
+local function frustum_rect(d) return portal_rect(d, 0, 0, d, d * VH / VW) end
+local function place(fake, names, pts)
+  for k = 1, #pts do fake.objects[names[k]].pos = pts[k] end
+end
+local PA, PB, UI = { "pA1", "pA2", "pA3", "pA4" }, { "pB1", "pB2", "pB3", "pB4" },
+  { layer = "Portal UI Layer" }
+local function popts(prefix, names, extra)
+  local o = { prefix = prefix, point_names = names, layer = "Portal UI Layer" }
+  for k, v in pairs(extra or {}) do o[k] = v end
+  return o
+end
+local function group(portals, extra)
+  local input = { portals = portals }
+  for k, v in pairs(extra or {}) do input[k] = v end
+  return portal.update_all(input)
+end
+
+test("arbitration: the nearer candidate owns the frame and the loser is hidden in the same frame",
+function()
+  portal.clear_cache()
+  local fake, cam = cross_fake(frustum_rect(100), PA)
+  for k, p in ipairs(frustum_rect(200)) do local o = fake.new("Point", PB[k]); o.pos = p end
+  -- both pools must exist first: a portal that has never drawn has nothing to hide, and the
+  -- result says so honestly instead of pretending it hid something
+  portal.ensure_chain("PA_", portal.pool_for_points(4), UI)
+  portal.ensure_chain("PB_", portal.pool_for_points(4), UI)
+  local eA, eB = 0, 0
+  local out = group({ popts("PA_", PA, { name = "A", on_fullscreen = function() eA = eA + 1 end }),
+                      popts("PB_", PB, { name = "B", on_fullscreen = function() eB = eB + 1 end }) })
+  check(out.status == "ok" and out.winner == "A", "the nearer candidate owns the frame")
+  near(out.depth, 100, 1e-9, "depth is the distance to the plane, in cm")
+  check(out.candidates == 2 and out.ambiguous == false, "both cover, and the gap is far outside the band")
+  check(out.hidden_by[1] == "B", "the loser is told to stop drawing this frame")
+  local a, b = out.portals[1], out.portals[2]
+  check(a.owns_screen == true and a.covers_screen == true, "the winner may draw and fire")
+  check(a.fullscreen_enter == true and eA == 1, "the winner's ENTER fired")
+  check(a.committed_boxes == a.pool_size, "the winner drew the illusion, at identity")
+  check(b.owns_screen == false and b.covers_screen == true, "B covers the screen but does not own it")
+  check(b.fullscreen_enter == true and eB == 0, "its edge is computed, its callback is not called (J-3)")
+  check(b.committed_boxes == nil, "a loser is hidden, not written: nothing is written for it")
+  check(b.hidden == true and b.suppressed_by == "A", "hidden, and it says whose decision it was")
+  check(fake.objects["PB_1"].visible == false and fake.objects["PA_1"].visible ~= false,
+    "the loser's chain is off screen, the winner's is on")
+  cases.uninstall()
+end)
+
+test("arbitration: a near tie refuses the teleport and keeps the picture (J-1, J-4)", function()
+  portal.clear_cache()
+  local fake, cam = cross_fake(frustum_rect(100), PA)
+  for k, p in ipairs(frustum_rect(105)) do local o = fake.new("Point", PB[k]); o.pos = p end
+  portal.ensure_chain("PA_", portal.pool_for_points(4), UI)
+  portal.ensure_chain("PB_", portal.pool_for_points(4), UI)
+  local eA, eB = 0, 0
+  local A, B = popts("PA_", PA, { name = "A", on_fullscreen = function() eA = eA + 1 end }),
+    popts("PB_", PB, { name = "B", on_fullscreen = function() eB = eB + 1 end })
+  local out = group({ A, B }, { arbitrate_band = 20 })
+  check(out.ambiguous == true, "5 cm apart is inside the band, so nobody can be sure")
+  check(out.winner == "A", "the picture is still decided: the nearest one draws")
+  check(eA == 0 and eB == 0, "no teleport on an ambiguous frame, for either portal")
+  check(out.portals[1].ambiguous_portal == true and out.portals[2].ambiguous_portal == true,
+    "both candidates report it")
+  check(out.portals[1].fullscreen_enter == true and out.portals[2].fullscreen_enter == true,
+    "both edges are computed, so neither latch gets stuck on a refused frame")
+  -- B becomes the nearer one, but by less than the band: ownership must not move, or the
+  -- picture alternates every frame between two portals that look the same from here
+  place(fake, PB, frustum_rect(98))
+  out = group({ A, B }, { arbitrate_band = 20 })
+  check(out.winner == "A" and out.ambiguous == true, "the challenger is nearer, still inside the band")
+  check(eA == 0 and eB == 0, "and still no teleport")
+  -- the gap is now 40 cm, outside the band: ownership moves to the nearer portal
+  place(fake, PB, frustum_rect(60))
+  check(portal.uncommit("PB_", UI) == true, "B's latch is opened, so its next frame writes the real shape")
+  out = group({ A, B }, { arbitrate_band = 20 })
+  check(out.winner == "B" and out.ambiguous == false, "outside the band, the nearer one takes over")
+  near(out.depth, 60, 1e-9, "the new winner's depth")
+  check(out.portals[2].owns_screen == true and out.portals[2].committed_boxes == nil,
+    "the new owner draws, and the uncommit frame does not re-enter")
+  check(out.portals[1].hidden == true and out.portals[1].suppressed_by == "B",
+    "the old owner is hidden this frame and says whose decision it was")
+  check(eA == 0 and eB == 0, "no callback yet, for either portal")
+  out = group({ A, B }, { arbitrate_band = 20 })
+  check(out.portals[2].fullscreen_enter == true and eB == 1 and eA == 0,
+    "its next covering frame ENTERS, and only the owner's callback runs (J-3)")
+  cases.uninstall()
+end)
+
+test("arbitration: the portal the player is passing through owns that frame", function()
+  portal.clear_cache()
+  local fake, cam = cross_fake(frustum_rect(100), PA)
+  for k, p in ipairs(frustum_rect(200)) do local o = fake.new("Point", PB[k]); o.pos = p end
+  portal.ensure_chain("PA_", portal.pool_for_points(4), UI)
+  portal.ensure_chain("PB_", portal.pool_for_points(4), UI)
+  local xa, xb = 0, 0
+  local A, B = popts("PA_", PA, { name = "A", on_cross = function() xa = xa + 1 end }),
+    popts("PB_", PB, { name = "B", on_cross = function() xb = xb + 1 end })
+  local out = group({ A, B })
+  check(out.winner == "A", "walking towards both, the nearer one owns the picture")
+  local pool = out.portals[1].pool_size
+  -- the crossing frame: A cannot be measured as covering (the camera is past its plane), B still
+  -- covers the whole screen. This is the frame where the wrong image would be shown.
+  cam.x = 110
+  out = group({ A, B })
+  check(out.candidates == 1 and out.winner == "A", "the crossing portal takes the frame, not the covering one")
+  check(xa == 1 and xb == 0, "the pass through A fires; B does not answer for it")
+  check(out.portals[1].cross_fired == true and out.portals[1].code == "not_visible",
+    "the solve still cannot draw A on that frame")
+  check(out.portals[1].behind == true and out.portals[1].hidden == nil,
+    "A's illusion is not ended: its committed chain keeps drawing")
+  check(out.portals[1].committed_boxes == pool, "identity is written again (" ..
+    tostring(out.portals[1].committed_boxes) .. "/" .. tostring(pool) .. ")")
+  check(out.portals[2].suppressed_by == "A" and out.portals[2].hidden == true,
+    "B is hidden, so the picture comes from the portal being passed through")
+  check(out.hidden_by[1] == "B", "and the summary names it")
+  cases.uninstall()
+end)
+
+test("arbitration: a portal behind the camera can never win, and a window is not a candidate",
+function()
+  portal.clear_cache()
+  local fake, cam = cross_fake(frustum_rect(100), PA)
+  -- B is a small window 300 cm away: it covers nothing, so it draws its own shape
+  for k, p in ipairs(portal_rect(300, 0, 0, 20, 15)) do
+    local o = fake.new("Point", PB[k]); o.pos = p
+  end
+  portal.ensure_chain("PA_", portal.pool_for_points(4), UI)
+  portal.ensure_chain("PB_", portal.pool_for_points(4), UI)
+  local eB = 0
+  local A, B = popts("PA_", PA, { name = "A" }),
+    popts("PB_", PB, { name = "B", on_fullscreen = function() eB = eB + 1 end })
+  local out = group({ A, B })
+  check(out.candidates == 1 and out.winner == "A", "only a portal that covers the screen can conflict")
+  check(out.portals[2].covers_screen == false and out.portals[2].owns_screen == true,
+    "the window stays active: it is not hidden")
+  check(out.portals[2].hidden == nil and out.portals[2].frames and out.portals[2].frames[1],
+    "and it gets the shape it solved")
+  -- now B covers the screen too, but from behind the eye: its |distance| is the smaller one,
+  -- so a depth rule alone would have given it the frame
+  place(fake, PB, portal_rect(-50, 0, 0, 200, 112.5))
+  out = group({ A, B })
+  check(out.candidates == 1 and out.winner == "A", "a portal behind the camera is not a candidate")
+  check(out.portals[2].code == "not_visible" and out.portals[2].behind == true,
+    "every point of it is behind the view")
+  check(out.portals[2].hidden == true and out.portals[2].suppressed_by == nil,
+    "it is hidden by its own behind-the-view path, not by arbitration: it was never a candidate")
+  -- arbitrate = false keeps the old behaviour: nothing is hidden, so the drawing order decides
+  place(fake, PB, frustum_rect(300))
+  out = group({ A, B }, { arbitrate = false })
+  check(out.winner == nil and out.hidden_by[1] == nil, "no ownership decision, nothing hidden")
+  check(eB == 1 and out.portals[2].hidden == nil, "both fire, which is exactly what arbitration prevents")
+  cases.uninstall()
+end)
+
+test("arbitration: a player teleport re-anchors every portal of the group (J-0)", function()
+  portal.clear_cache()
+  local fake, cam = cross_fake(frustum_rect(100), PA)
+  for k, p in ipairs(frustum_rect(200)) do local o = fake.new("Point", PB[k]); o.pos = p end
+  local xa, xb = 0, 0
+  local A, B = popts("PA_", PA, { name = "A", on_cross = function() xa = xa + 1 end }),
+    popts("PB_", PB, { name = "B", on_cross = function() xb = xb + 1 end })
+  group({ A, B })                        -- frame 1: no previous position, nothing can cross
+  cam.x = 1000                           -- frame 2: the player teleports 1000 cm ahead
+  local out = group({ A, B })
+  check(out.portals[2].cross_fired == true, "B's default limit (4 x its size) accepts a 1000 cm segment")
+  check(out.portals[1].cross_suppressed == "step_span", "A's smaller aperture rejects the same segment")
+  check(xa == 0 and xb == 1, "one teleport, and a crossing answered for it")
+  portal.clear_cache(); xa, xb = 0, 0
+  cam.x = 0
+  group({ A, B })
+  cam.x = 1000
+  out = group({ A, B }, { reanchor = true })
+  check(xa == 0 and xb == 0, "with reanchor nothing fires: no portal answers from before the jump")
+  check(out.portals[1].cross_suppressed == "reanchor" and out.portals[2].cross_suppressed == "reanchor",
+    "and the gate applies to every portal, not only to the one being passed through")
+  check(out.portals[1].crossed_plane == false and out.portals[2].crossed_plane == false,
+    "with no stored position there is no segment to test, so the plane reports no crossing")
+  cases.uninstall()
+end)
+
+test("arbitration: the camera is read once for the whole group, not per portal", function()
+  portal.clear_cache()
+  local fake, cam = cross_fake(frustum_rect(100), PA)
+  for k, p in ipairs(frustum_rect(200)) do local o = fake.new("Point", PB[k]); o.pos = p end
+  for k, p in ipairs(frustum_rect(300)) do local o = fake.new("Point", "pC" .. k); o.pos = p end
+  local cams = 0
+  fake.api.wl_get_camera_position = function() cams = cams + 1; return { x = cam.x, y = cam.y, z = cam.z } end
+  local out = group({ popts("PA_", PA, { name = "A" }), popts("PB_", PB, { name = "B" }),
+    popts("PC_", { "pC1", "pC2", "pC3", "pC4" }, { name = "C" }) }, { viewport = VP })
+  check(cams == 1, "one camera read for three portals (" .. cams .. ")")
+  check(out.viewport == VP, "the viewport given to the group is the one the pass uses")
+  check(out.portals[2].point_names and #out.portals[2].point_names == 4, "each portal keeps its own points")
+  check(out.candidates == 3 and out.winner == "A", "three candidates, the nearest one wins")
+  check(#out.hidden_by == 2, "the other two are hidden in the same frame")
+  cases.uninstall()
+end)
+
 -- ------------------------------------------------------------ report
 print(string.format("\npassed %d, failed %d", passed, failed))
 for i = 1, #failures do print("  FAIL " .. failures[i]) end

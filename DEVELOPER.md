@@ -290,22 +290,29 @@ Engine errors are Lua errors; `portal.update` catches them as `engine_error`.
   `uncommit(prefix, opts)` (opens the fullscreen latch: the next frame writes the solved
   shape instead).
 - Loop: `portal.apply(result, opts)` — `main.validate_result` first (nothing
-  written when it fails: `invalid_result`), then `apply_chain`. `portal.update(opts)`
-  is the per-frame entry point (`WF.portal.update{ layer = …, prefix = … }`):
-  point discovery (`point_001, point_002, …` while they exist) → `read_points` →
-  `read_viewport` → `ui_model` → `read_camera` → `decide_cross` (`main.cross_test` plus
-  the per-portal state, which is what fires `on_plane_cross` raw and `on_cross` accepted)
-  → `main.solve` → the fullscreen latch (`cover_enter` / `cover_exit` edges) → `portal.apply`
-  OR `portal.commit_chain` (the latch decides which) → visibility and the `on_behind` /
-  `on_fullscreen` / `on_fullscreen_exit` edges, all inside one `pcall` so a `wl_*`
-  error comes back as `engine_error`. The loop body is a local function; `portal.update`
-  is the only public entry. `decide_cross` runs BEFORE the solve on purpose: the frame in
-  which you cross the plane is usually one the solver refuses (`not_visible`,
-  `degenerate_polygon`), and the crossing must still fire. `portal.cross_state` is keyed
-  like `portal.cache`, `layer .. "|" .. prefix`, and carries `frames`, `last_sign`,
-  `cooldown`, `cross_frames`, `prev_camera`, `fullscreen_committed`, `force_apply`. A
-  COMMITTED frame never runs `apply_chain`, which is where `pool_size` usually comes from,
-  so the loop sets `result.pool_size` itself.
+  written when it fails: `invalid_result`), then `apply_chain`.
+  `portal.update(opts)` is the single-portal entry point and `portal.update_all(input)`
+  the multi-portal one. The frame is split in three halves so that ownership can be decided
+  before anything is drawn (`PLAN_CROSSING.md` section E): `measure_portal` (point discovery →
+  `read_points` → `read_viewport` → `ui_model` → the plane test → `main.solve`, with NO callback
+  and no write) → `arbitrate` (the nearest candidate wins, sticky inside `arbitrate_band`, a tie
+  inside the band refuses the teleport) → `finish_portal` (the state rules, the fullscreen edge,
+  then the write — or the single visibility call for a loser). `portal.update` is measure + finish
+  with that portal as the owner, so nothing changes for a caller with one portal.
+  `crossing_read` is the read-only half of the crossing decision (side, candidate, state
+  suppression), because arbitration has to know which portal the player is passing through before
+  it can say who owns the picture; `accept_cross` recomputes the same values and advances the
+  state, including for a blocked portal — which side the camera is on is a fact, only the firing is
+  a decision. The plane test runs BEFORE the solve on purpose: the frame in which you cross the
+  plane is usually one the solver refuses (`not_visible`, `degenerate_polygon`), and the crossing
+  must still fire. `portal.cross_state` is keyed like `portal.cache`, `layer .. "|" .. prefix`, and
+  carries `frames`, `last_sign`, `cooldown`, `cross_frames`, `prev_camera`,
+  `fullscreen_committed`, `force_apply`, `arbitration_hidden`. `portal.ownership` is keyed by group
+  and holds the last winner. A COMMITTED frame never runs `apply_chain`, which is where
+  `pool_size` usually comes from, so the loop sets `result.pool_size` itself.
+  `portal.update` wraps its pass in one `pcall` so a `wl_*` error comes back as `engine_error`;
+  `portal.update_all` protects each portal's two halves separately, so one broken prop does not
+  cost the whole frame.
 
 ### main.lua
 

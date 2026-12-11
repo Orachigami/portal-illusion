@@ -104,3 +104,21 @@ pool back from the fake engine: every box and the render target hold IDENTITY_PA
 asked for a box that differs from identity by 5e-4.
 the write cost of a COMMITTED frame (every pool box, verified unless verify = false) is counted offline
 only; nothing was executed in the game.
+
+# 2026-12-11 11:45 (+01:00) OFFLINE Lua 5.3 - arbitration pass (PLAN_CROSSING.md batch D)
+lua53 tests/test_all.lua  -> passed 9016, failed 0   (was 8963, +53 arbitration checks, 7 tests)
+lua53 tests/sandbox_check.lua -> sandbox check passed
+dist/game_bundle.lua rebuilt, 137856 bytes (portal.update_all, measure_portal / arbitrate / finish_portal,
+portal.ownership, covers_screen, owns_screen, depth, ambiguous_portal, suppressed_by, reanchor,
+arbitrate_band, arbitrate, group, hidden_by)
+two portals share one fake engine, each a rectangle exactly the frustum size at its own depth, so coverage
+is 1.0 for both and depth is the only difference between them. Checked: the nearer candidate wins, the loser
+is hidden in the same frame and its edge is computed without its callback running, a tie inside
+arbitrate_band keeps the picture with the recorded owner but refuses the teleport, ownership moves only when
+the challenger is nearer by more than the band, a portal behind the camera is never a candidate, and the
+portal being crossed owns the frame the crossing fires even though coverage cannot see it, and the camera is
+read once for the whole group (the seventh test counts it: three portals, one read).
+Nothing was executed in the game. Whether wl_set_object_visible takes effect in the frame it is written is
+still an open live question: if it lands one frame later, a loser can be seen for that frame and arbitration
+would have to hold its boxes at identity as well.
+

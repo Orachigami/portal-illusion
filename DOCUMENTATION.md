@@ -176,6 +176,10 @@ r.crossed_plane   the camera changed side of the portal plane since the last fra
 r.cross_fired     portal.update accepted a crossing (the fields are § 5)
 r.fullscreen_committed  the latch is closed, so the chain is held at identity (§ 4)
 r.committed_boxes  pool boxes written with IDENTITY_PARAMS this frame
+r.covers_screen   this portal covers the whole screen from the CURRENT camera and is in front
+r.owns_screen     this portal may draw and fire (see § 4, "Which portal owns the screen")
+r.depth           |distance| to the plane, in cm - what arbitration compares
+r.suppressed_by   the name of the portal that took the frame, when this one was blocked
 r.verification    max_vertex_distance, areas (self-check, px / px²)
 ```
 
@@ -460,6 +464,57 @@ Names are looked up only **below** each layer (`wl_get_object_below`), so the
 same `prefix` can be reused; each portal's chain grows and shrinks
 independently.
 
+### Which portal owns the screen (several portals, one frame)
+
+Two portals that both cover the screen cannot both answer for it: the picture you see is one of
+them, and the teleport you fire may be for the other. A single `portal.update` call cannot decide
+that, because it only ever sees one portal, so `portal.update_all` measures every portal first and
+decides before anything is drawn:
+
+```lua
+local frame = WF.portal.update_all{
+  portals = {
+    { layer = "Portal A", prefix = "PA_", name = "A", on_cross = function(c) teleport("A", c) end },
+    { layer = "Portal B", prefix = "PB_", name = "B", on_cross = function(c) teleport("B", c) end },
+  },
+  arbitrate_band = 20,            -- cm
+  group = "hall",                 -- the ownership record, so two groups cannot answer for each other
+}
+print(frame.winner, frame.ambiguous, frame.hidden_by[1])
+```
+
+The rules:
+
+- Only a portal that covers the whole screen **from the current camera** and is **strictly in
+  front of it** can own the frame. A portal behind the eye is never a candidate, even when its
+  plane is nearer, so a pass cannot be answered for by a portal the player has already left.
+- A portal that covers nothing is not a candidate: it draws its own shape, which is what a window
+  is, and it is never hidden.
+- Among candidates the nearest one wins, and ownership is **sticky**: another portal takes over only
+  when it is nearer by more than `arbitrate_band`, so two portals at nearly the same depth do not
+  alternate every frame.
+- When two candidates are inside the band the picture is still decided (the recorded owner draws),
+  but the teleport is refused for all of them and every candidate reports `ambiguous_portal = true`,
+  because nobody can know which aperture the player would pass through.
+- Only the winner's callbacks run. A loser reports `suppressed_by` and is hidden in the same frame
+  with one visibility call, which is cheaper than writing identity into every box of its pool; its
+  edge is still computed, so its latch does not get stuck.
+- The portal the player is passing through owns that frame whatever its coverage measures: on the
+  crossing frame the camera is already past its plane, so coverage cannot see it, and that is the
+  frame where the wrong image would otherwise be shown.
+- A player teleport invalidates the memory of every portal in the group: pass `reanchor = true` on
+  the frame after it, otherwise one segment that spans the jump can be read as a crossing by
+  several portals at once.
+
+The cost is one extra projection per extra portal per frame, not one extra spawn. The camera and
+the viewport are read once for the whole group, and any option not given per portal is inherited
+from the outer table. `arbitrate = false` keeps the old behaviour: nobody is hidden and every
+portal fires, so the engine's drawing order decides.
+
+What still needs a live check: whether `wl_set_object_visible` takes effect in the frame it is
+written. If it lands one frame later, a loser can still be seen for that frame, and the arbitration
+pass would have to hold its boxes at identity as well.
+
 ### Hand-built hierarchy: restoring the content image
 
 For boxes built by hand (not by `portal.update`), compute the inverse chain from
@@ -560,6 +615,9 @@ options = {
 | `keep_visible_behind` | `false` | do not hide the chain when all points are behind |
 | `prev_camera` | — | overrides the position portal.update remembers (see § 5) |
 | `portal_moved` | `false` | the frame in which you moved the point props: no crossing, the state re-anchors |
+| `reanchor` | `false` | the frame right after a PLAYER teleport: the stored position is dropped, and in a `portal.update_all` group this applies to every portal |
+| `name` | the state key | the name arbitration reports for this portal (`suppressed_by`, `hidden_by`, `winner`) |
+| `camera` / `viewport` | — | an override; `portal.update_all` reads them once for the whole group |
 | `cross_mode` | `"aperture+cover"` | `"aperture"` = hit point inside the aperture only, `"plane"` = the sign change alone |
 | `cover_back` | `0.25` | fraction of the portal size the coverage sample sits before the crossing point |
 | `max_step` | `4 × portal size` | a bigger step is a teleport: no crossing for it; `false` turns the rule off |
@@ -573,6 +631,15 @@ options = {
 | `on_behind` | — | called every run with all points behind |
 | `on_fullscreen` | — | called ONCE when the image starts covering the screen (the ENTER edge) |
 | `on_fullscreen_exit` | — | called ONCE when it stops covering the screen (the EXIT edge) |
+| `group` | `"default"` | the ownership record for one `portal.update_all` call, so two independent groups cannot answer for each other |
+| `arbitrate_band` | `20` cm | ownership is sticky inside this band, and a near tie inside it refuses the teleport (§ 4) |
+| `arbitrate` | `true` when more than one portal is given | `false` keeps the old behaviour: nothing hidden, every portal fires |
+
+`portal.update_all` returns `{ status, portals = { the per-portal results in the order given },
+winner, winner_key, depth, candidates, ambiguous, hidden_by, group, band, camera_position,
+viewport }`. Every portal result also carries `covers_screen`, `owns_screen`, `depth`,
+`ambiguous_portal` and `suppressed_by` (§ 4). `portal.clear_cache()` clears the ownership records
+with the rest of the state, and `portal.remove_chain` drops the record naming the portal it removes.
 
 ---
 
