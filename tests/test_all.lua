@@ -2070,18 +2070,47 @@ test("portal travel: the write is verified, and an engine that ignores it is rep
   cases.uninstall()
 end)
 
-test("portal travel: an offset that is not a vector writes nothing at all", function()
+test("portal travel: the vector is the one the frame was called with, so a caller can flip it inside on_cross", function()
+  portal.clear_cache()
+  local fake, cam = cross_fake(portal_rect(500, 0, 0, 20, 15), PA)
+  portal.ensure_chain("PA_", portal.pool_for_points(4), UI)
+  local off = { x = 100, y = 0, z = 0 }
+  local o = popts("PA_", PA, { cross_mode = "aperture", cross_cooldown = 0, portal_offset = off,
+    on_cross = function() off.x, off.y, off.z = -off.x, -off.y, -off.z end })
+  cam.x = 460
+  portal.update(o)
+  cam.x = 540
+  local r = portal.update(o)
+  check(r.cross_fired == true and r.portal_move ~= nil and r.portal_move.offset.x == 100,
+    "the callback negated the caller's table, and THIS frame still applied +100")
+  near(fake.objects[PA[1]].pos.x, 600, 1e-12, "the props went the way the frame was called, not back")
+  cam.x = 620
+  portal.update(o)                     -- the frame after a move has no segment: it re-anchors
+  cam.x = 580
+  r = portal.update(o)                 -- and walking back through the moved plane earns the crossing
+  check(r.cross_fired == true and r.portal_move.offset.x == -100, "the negation took effect on this frame")
+  for k = 1, 4 do
+    near(fake.objects[PA[k]].pos.x, 500, 1e-12, "the round trip puts every point back where it started")
+  end
+  cam.x = 520
+  r = portal.update(o)
+  check(r.portal_move_error == nil, "a valid offset reports nothing but the move itself")
+  cases.uninstall()
+end)
+
+test("portal travel: an offset that is not a vector is reported on every frame, not only when it fires", function()
   portal.clear_cache()
   local fake, cam = cross_fake(portal_rect(500, 0, 0, 20, 15), PA)
   portal.ensure_chain("PA_", portal.pool_for_points(4), UI)
   local o = popts("PA_", PA, { cross_mode = "aperture", cross_cooldown = 0, portal_offset = { x = 100 } })
   cam.x = 460
-  portal.update(o)
-  cam.x = 540
   local r = portal.update(o)
-  check(r.cross_fired == true, "the crossing itself is unaffected by the bad offset")
-  check(r.portal_move == nil and r.portal_move_error == "invalid_offset",
-    "the offset is refused before a single prop is touched")
+  check(r.cross_fired == false and r.portal_move_error == "invalid_offset",
+    "a frame that does not even cross still says the configuration is broken")
+  cam.x = 540
+  r = portal.update(o)
+  check(r.cross_fired == true and r.portal_move_error == "invalid_offset" and r.portal_move == nil,
+    "the crossing is accepted as before, and the move is refused before a single prop is touched")
   near(fake.objects[PA[1]].pos.x, 500, 1e-12, "and the points are exactly where they were")
   cam.x = 520
   r = portal.update(o)

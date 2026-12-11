@@ -2506,6 +2506,20 @@ local function finish_portal(rec, active, ambiguous, winner_name)
     if blocked and winner_name then f.suppressed_by = winner_name end
   end
   fields(result)
+  -- J-5 snapshot, taken BEFORE the callbacks: the frame applies the vector it WAS CALLED WITH.
+  -- A caller that negates its own offset table inside on_cross - the round trip, one vector
+  -- flipped per pass, which is how a stored vector is usually kept - must not change what THIS
+  -- frame moves; it flips the next frame. A portal_offset that is not three finite numbers is
+  -- reported on every frame from now on: that is a configuration error, and saying so is
+  -- cheaper than letting a portal sit still while the player keeps teleporting.
+  local offset, offset_err
+  if opts.portal_offset ~= nil then
+    offset = vector.to3(opts.portal_offset)
+    if not offset then
+      offset_err = { code = "invalid_offset", message = "portal_offset must be three finite numbers" }
+      result.portal_move_error, result.portal_move_message = offset_err.code, offset_err.message
+    end
+  end
   if allow_cb then
     -- on_plane_cross keeps its old meaning: the RAW plane test, no aperture test, no state.
     -- on_cross is the ACCEPTED crossing: filtered by cross_mode, by the state and by ownership.
@@ -2519,8 +2533,8 @@ local function finish_portal(rec, active, ambiguous, winner_name)
   -- SEAM moved the plane itself: no next frame may measure an old camera against a new plane
   -- (PLAN_CROSSING.md section G-1 - here that rule is the seam's business, not the caller's).
   local move
-  if fired and opts.portal_offset and opts.move_portal ~= false then
-    local mv, me = portal.move_points(rec.names, opts.portal_offset, opts)
+  if fired and offset and opts.move_portal ~= false then
+    local mv, me = portal.move_points(rec.names, offset, opts)
     if mv then
       move = mv
       st.prev_camera, st.last_sign = nil, 0
@@ -2590,6 +2604,7 @@ local function finish_portal(rec, active, ambiguous, winner_name)
       f.point_names = rec.names
       fields(f)
       if move then f.portal_move = move end
+      if offset_err then f.portal_move_error, f.portal_move_message = offset_err.code, offset_err.message end
       return f
     end
     result.committed_boxes = info.boxes
@@ -2600,6 +2615,7 @@ local function finish_portal(rec, active, ambiguous, winner_name)
       f.point_names = rec.names
       fields(f)
       if move then f.portal_move = move end
+      if offset_err then f.portal_move_error, f.portal_move_message = offset_err.code, offset_err.message end
       return f
     end
   end

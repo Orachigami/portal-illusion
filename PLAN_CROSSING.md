@@ -353,7 +353,12 @@ is a per-portal condition and has no global meaning.
     against the new plane, and a teleport shorter than `max_step` = 4 x portal_size would fire a
     PHANTOM crossing on the plane that just moved. `portal_moved` must therefore NOT be passed
     by the caller on the frame after a seam move: it costs a second dead frame.
-  - **the move happens AFTER the callbacks and AFTER the solve**, so the caller's teleport is
+  - the offset is a snapshot taken BEFORE the callbacks run: a caller that negates its OWN vector
+    table inside `on_cross` (the round trip: one vector, flipped per pass, which is how a stored
+    vector is kept) flips the NEXT frame's move and never this one. Tested, because the caller's
+    script does exactly that; without the snapshot the teleport and the portal move would fight
+    inside one frame.
+  - the move happens AFTER the callbacks and AFTER the solve, so the caller's teleport is
     already issued and the frame still draws the portal the player passed through (the props
     are the solve's INPUT, read at the top of the frame; the box chain is not parented to them,
     so moving points moves nothing that is drawn).
@@ -456,7 +461,7 @@ bound is the only thing left holding it. Item 16 of this list (three round trips
 `portal` does not teleport and does not keep the caller's offset, so a test for it would
 test the test. Item 17 (`opts.player_position`) is unimplemented, on purpose: see § I-4.
 
-**Batch F status:** the portal travels, 5 tests, 26 checks. One portal with a 40x30 aperture
+**Batch F status:** the portal travels, 6 tests, 57 checks. One portal with a 40x30 aperture
 crossed at 100 cm of offset proves the four props land on the new plane, that the frame AFTER
 a move has no segment (`plane_step` nil, `crossed` false) because the seam re-anchored itself,
 and that `plane_distance` is then measured against the plane where the props ARE. A rect lying
@@ -465,9 +470,15 @@ compares the written box params with the travel on and off: identical, so the mo
 replaces the solve. Two portals in one group with the offset given at GROUP level: the portal
 being passed through travels, the loser does not, `update_all` reports `moved = { "A" }`, and
 the travelling happens on a frame the solver answers `not_visible` for - a teleport is not a
-draw. Then the two honesty paths: a fake setter that ignores the write gives `verified = false`
-with `max_error = 100` and the props unmoved, and `portal_offset = { x = 100 }` (no y, no z)
-writes nothing and says `portal_move_error = "invalid_offset"` without re-anchoring. Item 12
+draw. Then the three honesty paths: a fake setter that ignores the write gives `verified = false`
+with `max_error = 100` and the props unmoved, the same crossing with `verify = false` answers
+`checked = false` with neither `verified` nor `max_error`, and `portal_offset = { x = 100 }` (no
+y, no z) writes nothing, says `portal_move_error = "invalid_offset"` on EVERY frame while the
+option stays broken, and does not re-anchor. And the snapshot test: the caller negates its OWN
+vector table inside `on_cross` (the round trip, the pattern § I-2 recommends), the frame still
+applies the vector it was called with, the NEXT frame applies the negated one, and the four points
+land back within 1e-12 of where they started - the two tests that could have fought each other
+inside one frame. Item 12
 of this list (a portal that follows the player every frame) is now the NORMAL case rather than
 a corner: the seam re-anchors on the frame it moves, so `crossed` cannot be true on the next
 frame; the standalone test for it is still not written, and the live question that decides

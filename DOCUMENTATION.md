@@ -438,8 +438,11 @@ accepted crossing per pass:
   `verify = false` nothing is read back, and `portal_move` carries `checked = false` in place of
   `verified`. A
   `portal_offset` that is not three finite numbers is refused before any prop is touched
-  (`portal_move_error = "invalid_offset"`). The cost is one write and one read-back per point, on
-  the crossing frame only, and no prop spawn at all.
+  (`portal_move_error = "invalid_offset"`). The vector is the one the frame was CALLED with: a
+  caller that negates its own table inside `on_cross` (the round-trip pattern) flips the NEXT
+  frame's move, never this one, and the error is reported on every frame while the option stays
+  broken. The cost is one write and one read-back per point, on the crossing frame only, and no
+  prop spawn at all.
 - `prev_camera` is now an OVERRIDE of what the loop remembers; `portal.reset_plane(prefix)`
   drops the state, and the frame after it cannot fire — that is the price of re-anchoring.
 - `on_fullscreen` fires on the ENTER edge only and `on_fullscreen_exit` on the EXIT edge,

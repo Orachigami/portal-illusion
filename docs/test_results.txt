@@ -170,3 +170,21 @@ than closing: whether wl_get_camera_position returns the post-teleport position 
 no longer gates correctness, because after a seam move the next frame has no segment to measure,
 so what it decides is how many frames of the illusion the re-anchor costs, not whether a phantom
 crossing can fire.
+
+
+# 2026-12-11 17:25 (+01:00) OFFLINE Lua 5.3 - offset snapshot pass (PLAN_CROSSING.md batch F follow-up)
+## tests/test_all.lua (default)
+passed 9085, failed 0
+## tests/sandbox_check.lua
+sandbox check passed
+## tools/build_bundle.lua
+dist/game_bundle.lua 148439 bytes
+Two new tests, 8 checks, for one rule the caller's own script needs: the offset is SNAPSHOT before
+the callbacks run. A caller that keeps one vector and negates it inside on_cross - the round trip
+of section I-2, and what an in-game prop does with a stored "Destination Offset" - must not change
+what THIS frame moves. The test negates the table the update call was given and asserts the frame
+still applies +100, the next accepted crossing applies -100, and all four point props come back
+within 1e-12 of where they started. The invalid-offset test now also asserts the error is reported
+on a frame that does not fire, which is what turns a silently unmoving portal into a visible
+configuration error.
+Nothing was executed in the game.
