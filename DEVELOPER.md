@@ -307,7 +307,9 @@ Engine errors are Lua errors; `portal.update` catches them as `engine_error`.
   plane is usually one the solver refuses (`not_visible`, `degenerate_polygon`), and the crossing
   must still fire. `portal.cross_state` is keyed like `portal.cache`, `layer .. "|" .. prefix`, and
   carries `frames`, `last_sign`, `cooldown`, `cross_frames`, `prev_camera`,
-  `fullscreen_committed`, `force_apply`, `arbitration_hidden`. `portal.ownership` is keyed by group
+  `band_side` and `band_reach` (the side a fire armed the reverse band on, and the deepest
+  distance seen on it - `crossing_read` measures it, `accept_cross` stores it, even for a
+  blocked portal), `fullscreen_committed`, `force_apply`, `arbitration_hidden`. `portal.ownership` is keyed by group
   and holds the last winner. A COMMITTED frame never runs `apply_chain`, which is where
   `pool_size` usually comes from, so the loop sets `result.pool_size` itself.
   `portal.update` wraps its pass in one `pcall` so a `wl_*` error comes back as `engine_error`;

@@ -1867,6 +1867,76 @@ test("arbitration: the camera is read once for the whole group, not per portal",
   cases.uninstall()
 end)
 
+-- ------------------------------------------------------------ section I: the reverse band
+-- I-3: after a crossing has teleported the player, standing at the boundary jitters: the next
+-- frame reads the camera a few cm past the plane, the frame after that reads it back on the far
+-- side of the plane, and a fresh crossing fires for it. The band is the caller's lever: a
+-- crossing BACK is refused until the camera has been cross_band cm deep on the side it was sent
+-- to. It is a distance in cm because for a portal that follows the player that depth is a
+-- fixed number only the caller knows.
+
+test("crossing: the reverse band refuses the crossing back until the walk earns it (I-3)", function()
+  portal.clear_cache()
+  local fake, cam = cross_fake(portal_rect(500, 0, 0, 200, 150), PA)
+  portal.ensure_chain("PA_", portal.pool_for_points(4), UI)
+  local fired = 0
+  local o = popts("PA_", PA, { cross_mode = "aperture", cross_band = 50, cross_cooldown = 0,
+    on_cross = function() fired = fired + 1 end })
+  cam.x = 460
+  portal.update(o)                     -- frame 1: nothing stored yet, nothing can cross
+  cam.x = 540
+  local r = portal.update(o)           -- frame 2: 40 cm past the plane, the crossing fires
+  check(r.cross_fired == true and fired == 1, "the forward crossing fires")
+  local fwd = r.cross_front_to_back
+  cam.x = 505
+  r = portal.update(o)                 -- frame 3: still on the far side, 5 cm past the plane
+  check(r.cross_candidate == false and r.cross_suppressed == nil,
+    "no candidate, so nothing reports a refusal: the band label needs a crossing on the table")
+  cam.x = 495
+  r = portal.update(o)                 -- frame 4: shuffled back through the plane
+  check(r.cross_candidate == true and r.cross_fired == false and fired == 1,
+    "the crossing back is a candidate, and the band keeps it from firing")
+  check(r.cross_suppressed == "cross_band", "refused by the band, not by the cooldown or the step")
+  near(r.cross_reach, 40, 1e-9, "the result says how deep the camera got on that side: 40 cm")
+  check(r.cross_front_to_back ~= fwd, "the direction of the pass is reported (I-1)")
+  cam.x = 560
+  r = portal.update(o)                 -- frame 5: back through the plane, forward again
+  check(r.cross_fired == true and fired == 2, "the band does not block the forward direction")
+  cam.x = 480
+  r = portal.update(o)                 -- frame 6: coming back from 60 cm deep
+  check(r.cross_fired == true and fired == 3, "a walk deeper than the band earns the crossing back")
+  check(r.cross_suppressed == nil, "and nothing reports a suppression on that frame")
+  cases.uninstall()
+end)
+
+test("crossing: with no cross_band the crossing back fires, and the jitter ends as a storm", function()
+  portal.clear_cache()
+  local fake, cam = cross_fake(portal_rect(500, 0, 0, 200, 150), PA)
+  portal.ensure_chain("PA_", portal.pool_for_points(4), UI)
+  local fired, storm = 0, false
+  local o = popts("PA_", PA, { cross_mode = "aperture", cross_cooldown = 0,
+    on_cross = function() fired = fired + 1 end })
+  cam.x = 460
+  portal.update(o)
+  cam.x = 540
+  local r = portal.update(o)
+  check(r.cross_fired == true, "the forward crossing fires")
+  cam.x = 495
+  r = portal.update(o)
+  check(r.cross_fired == true and fired == 2, "5 cm past the plane: the crossing back fires anyway")
+  check(r.cross_suppressed == nil, "cross_band = 0 is the default: the rule is off, the old behaviour")
+  -- the same jitter left unbounded is exactly what batch B's storm bound catches, so the
+  -- result says so instead of firing forever
+  for i = 1, 12 do
+    cam.x = (i % 2 == 0) and 540 or 460
+    r = portal.update(o)
+    if r.cross_storm == true then storm = true end
+  end
+  check(storm, "a boundary jitter with the band off ends as cross_storm, not as endless teleports")
+  check(fired <= 6, "and at most cross_limit + the two fires above (" .. fired .. ")")
+  cases.uninstall()
+end)
+
 -- ------------------------------------------------------------ report
 print(string.format("\npassed %d, failed %d", passed, failed))
 for i = 1, #failures do print("  FAIL " .. failures[i]) end

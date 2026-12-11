@@ -174,6 +174,10 @@ r.cover_ratio     the clipped aperture over the viewport area: what the latch te
 r.behind_camera   points behind the camera (all → the chain is hidden)
 r.crossed_plane   the camera changed side of the portal plane since the last frame
 r.cross_fired     portal.update accepted a crossing (the fields are § 5)
+r.cross_front_to_back  which way the segment passed the plane, on a frame whose segment
+                  crossed it (nil otherwise) - the direction, reported and never filtered
+r.cross_reach     cm: how deep the camera got on the side a fire left it on, reported when
+                  the reverse band refused the crossing (see § 5)
 r.fullscreen_committed  the latch is closed, so the chain is held at identity (§ 4)
 r.committed_boxes  pool boxes written with IDENTITY_PARAMS this frame
 r.covers_screen   this portal covers the whole screen from the CURRENT camera and is in front
@@ -396,8 +400,23 @@ accepted crossing per pass:
   in which you moved the point props: the stored camera and side are dropped and re-anchored),
   `"cooldown"` (`cross_cooldown` frames after a fire), `"step_span"` (the step exceeded
   `max_step`, default 4 × portal size — a segment that spans a teleport is not a walk),
-  `"storm"` (more than `cross_limit` accepted crossings inside `cross_window` frames, which
-  also sets `cross_storm`).
+  `"cross_band"` (a crossing BACK over the same plane, inside `cross_band` of it), `"storm"`
+  (more than `cross_limit` accepted crossings inside `cross_window` frames, which also sets
+  `cross_storm`).
+- `cross_band` is the lever for the jitter you get standing at the boundary after a teleport. The
+  crossing that FIRES arms it on the side it left the camera on and resets the reach to that frame's
+  depth; later frames deepen the reach to the DEEPEST `|distance|` seen on that side; a crossing
+  coming BACK from that side is refused while the reach is under the band, with `cross_reach` telling
+  you the depth you reached. It blocks ONE direction only - a second pass the SAME way is never
+  blocked - so with the band off an alternating jitter keeps firing until the storm bound stops it.
+  And if the band is bigger than the depth your teleport leaves the player at, that portal is
+  effectively ONE-WAY. `portal.reset_plane`, `portal_moved` and `reanchor` drop the band with the
+  rest of the plane state.
+- `cross_front_to_back` says which way the segment passed the plane. The plane test stays
+  symmetric — `portal` never filters a direction — so the caller can map forward to side B
+  and backward to side A. The reverse teleport should then be the NEGATED offset the caller
+  stored for the forward one, not a fresh computation: recomputing it while the portal has
+  also moved drifts the player a little each round trip.
 - `prev_camera` is now an OVERRIDE of what the loop remembers; `portal.reset_plane(prefix)`
   drops the state, and the frame after it cannot fire — that is the price of re-anchoring.
 - `on_fullscreen` fires on the ENTER edge only and `on_fullscreen_exit` on the EXIT edge,
@@ -622,6 +641,7 @@ options = {
 | `cover_back` | `0.25` | fraction of the portal size the coverage sample sits before the crossing point |
 | `max_step` | `4 × portal size` | a bigger step is a teleport: no crossing for it; `false` turns the rule off |
 | `cross_cooldown` | `1` | frames after a fired crossing in which none may fire |
+| `cross_band` | `0` (off) | cm: after a crossing has fired, a crossing BACK over the same plane is refused until the camera has been this deep on the side it was sent to (`cross_suppressed = "cross_band"`, `cross_reach` says the depth). Bigger than the depth the teleport leaves the player at, and the portal becomes ONE-WAY |
 | `cross_window` / `cross_limit` | `90` / `5` | the storm bound: more than `cross_limit` accepted crossings inside `cross_window` frames stops the firing |
 | `cover_enter` | `0.999` | the fullscreen latch ENTERS when `result.cover_ratio` reaches this fraction of the viewport area |
 | `cover_exit` | `0.995` | and EXITS below this: two thresholds so a coverage measurement between them changes nothing |

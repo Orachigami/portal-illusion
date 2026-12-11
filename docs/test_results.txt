@@ -122,3 +122,21 @@ Nothing was executed in the game. Whether wl_set_object_visible takes effect in 
 still an open live question: if it lands one frame later, a loser can be seen for that frame and arbitration
 would have to hold its boxes at identity as well.
 
+
+# 2026-12-11 12:55 (+01:00) OFFLINE Lua 5.3 - reverse band pass (PLAN_CROSSING.md batch E)
+## tests/test_all.lua (default)
+passed 9030, failed 0
+## tests/sandbox_check.lua
+sandbox check passed
+## tools/build_bundle.lua
+dist/game_bundle.lua 141592 bytes
+Two new tests, 14 checks, one portal in cross_mode "aperture" so only the plane and the state are
+exercised. The forward crossing fires, the crossing back 5 cm past the plane is refused with
+cross_suppressed = "cross_band" and cross_reach = 40 beside it, a pass in the SAME direction is not
+refused, and coming back from 60 cm deep (band 50) earns the crossing back. The second test pins the
+default: cross_band = 0 leaves the rule off, the crossing back fires, and an alternating boundary
+jitter then ends as cross_storm rather than as endless teleports. cross_front_to_back is checked to
+flip between the two directions (I-1: reported, never filtered). One caveat the tests do not cover: a
+band deeper than the teleport's landing depth makes that portal one-way, so the default stays 0.
+Nothing was executed in the game. I-4 (opts.player_position) is not implemented: whether the camera
+is the player in your setup is a live question, and update_all reads one camera for the whole group.

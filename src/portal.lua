@@ -641,6 +641,7 @@ function portal.reset_plane(prefix, opts)
   local st = portal.cross_state[lname .. "|" .. (prefix or "PRJ_")]
   if not st then return false end
   st.prev_camera, st.last_sign, st.cooldown, st.cross_frames = nil, 0, 0, {}
+  st.band_side, st.band_reach = 0, 0
   return true
 end
 
@@ -678,9 +679,11 @@ local function cross_geometry(opts, points, camera, st, viewport, projection_opt
   local prev = opts.prev_camera or st.prev_camera
   if opts.portal_moved or opts.reanchor then
     -- the plane moved (portal_moved) or the player teleported (reanchor, J-0): the stored
-    -- camera position and the stored side mean nothing any more, so both are dropped and the
+    -- camera position and the stored side mean nothing any more, so both are dropped, the
+    -- reverse band goes with them (it is measured against a plane that has moved), and the
     -- state re-anchors from this frame
     prev, st.last_sign = nil, 0
+    st.band_side, st.band_reach = 0, 0
   end
   local x = main.cross_test(points, camera, prev, projection_opts, viewport,
     { cover_back = opts.cover_back })
@@ -689,11 +692,6 @@ local function cross_geometry(opts, points, camera, st, viewport, projection_opt
   return x
 end
 
--- The state part, run once the ownership is known. `blocked` is the reason a portal may not
--- fire even though its geometry says yes: "other_portal" (another portal owns the screen) or
--- "ambiguous" (two portals cover the screen at nearly the same depth, J-1). It still advances
--- the state, because which side the camera is on and where it was last frame are facts, not
--- decisions. Returns fired, suppressed, storm, candidate.
 -- What the geometry and the state say for this frame, WITHOUT advancing anything: arbitration
 -- must know which portal the player is passing through before it decides who owns the picture
 -- (J-3), so this half is read-only. Returns side, candidate, state_suppressed.
@@ -715,6 +713,31 @@ local function crossing_read(opts, x, st)
   elseif x.cross_mode == "aperture+cover" then
     candidate = candidate and x.inside and covered
   end
+  -- I-3: the REVERSE band, computed for every frame and returned as the fourth value (accept_cross
+  -- stores it). A crossing that comes back FROM the side the last accepted crossing left the camera
+  -- on (st.band_side) is refused until that side has been reached at least opts.cross_band deep.
+  -- The measure is the DEEPEST |distance| seen on that side, not this frame's: a camera that walked
+  -- 100 cm into the view and then creeps back to the plane has earned the crossing, while one the
+  -- teleport parked 30 cm past the plane and that then shuffles back has not - that shuffle is the
+  -- jitter. The band is a distance in cm, not an epsilon, because for a portal that follows the
+  -- player the camera lands at a FIXED distance from the plane (PLAN_CROSSING.md section I-3); 0,
+  -- the default, leaves the rule off. Reported as cross_suppressed = "cross_band".
+  local band = opts.cross_band or 0
+  local from = 0
+  if x.prev_distance and math.abs(x.prev_distance) > (x.eps or 0) then
+    from = (x.prev_distance > 0) and 1 or -1
+  elseif side ~= 0 then
+    from = side
+  end
+  local reach = st.band_reach or 0
+  if st.band_side ~= 0 then
+    if side == st.band_side then
+      reach = math.max(reach, math.abs(x.distance))
+    elseif from == st.band_side then
+      -- this frame is already across: the reach of the side it came from stands as it was
+      reach = math.max(reach, math.abs(x.prev_distance or 0))
+    end
+  end
   local suppressed
   if opts.portal_moved then
     suppressed = "portal_moved"
@@ -727,18 +750,24 @@ local function crossing_read(opts, x, st)
     if limit == nil then limit = 4 * (x.portal_size or 0) end
     if limit and limit ~= false and x.step and x.step > limit then
       suppressed = "step_span"
+    elseif candidate and band > 0 and st.band_side ~= 0 and from == st.band_side and reach < band then
+      suppressed = "cross_band"
     end
   end
-  return side, candidate, suppressed
+  return side, candidate, suppressed, reach
 end
 
--- Advances the state and applies the ownership block, once the winner is known. Returns
+-- Advances the state and applies the ownership block, once the winner is known: the reverse
+-- band above, the cooldown, the storm bound and the re-anchor for the next frame. Returns
 -- fired, suppressed, storm, candidate. The state still advances for a blocked portal, because
 -- which side the camera is on and where it was last frame are facts, not decisions; only the
 -- firing is refused, and a blocked portal is not counted in the storm window (J-3).
 local function accept_cross(opts, x, st, blocked, camera)
   st.frames = st.frames + 1
-  local side, candidate, suppressed = crossing_read(opts, x, st)
+  local side, candidate, suppressed, reach = crossing_read(opts, x, st)
+  -- the reach of the armed side accumulates every frame: it is a measurement, not a decision,
+  -- so a blocked portal still keeps it
+  st.band_reach = reach
   local storm = false
   local fired = (candidate and not suppressed and not blocked) and true or false
   if fired then
@@ -755,13 +784,19 @@ local function accept_cross(opts, x, st, blocked, camera)
     end
     st.cross_frames = kept
   end
+  -- I-3: an ACCEPTED crossing arms the band for the side it left the camera on, and the reach
+  -- restarts at this frame's depth. Only a fire arms it: the band models the teleport at the
+  -- boundary, so a crossing that was refused must not leave the band remembering it happened.
+  if fired then
+    st.band_side, st.band_reach = side, math.abs(x.distance or 0)
+  end
   -- re-anchor for the next frame
   st.prev_camera = { x = camera.position.x, y = camera.position.y, z = camera.position.z }
   if side ~= 0 then st.last_sign = side end
   -- the cooldown counts frames AFTER the fire, so it is consumed only on a frame that
   -- did not fire: cross_cooldown = 1 holds the next frame, 0 holds none.
   if not fired and st.cooldown > 0 then st.cooldown = st.cooldown - 1 end
-  return fired, suppressed or blocked, storm, candidate
+  return fired, suppressed or blocked, storm, candidate, reach
 end
 
 -- One frame of the portal, unprotected (see portal.update for the options).
@@ -816,7 +851,7 @@ local function measure_portal(opts, camera, viewport)
   end
   local st = portal.cross_state[key]
   if not st then
-    st = { frames = 0, last_sign = 0, cooldown = 0, cross_frames = {},
+    st = { frames = 0, last_sign = 0, cooldown = 0, cross_frames = {}, band_side = 0, band_reach = 0,
            fullscreen_committed = false, force_apply = false, arbitration_hidden = false }
     portal.cross_state[key] = st
   end
@@ -872,9 +907,10 @@ local function finish_portal(rec, active, ambiguous, winner_name)
     blocked = "other_portal"
   end
   local allow_cb = active and not (contested and ambiguous)
-  local fired, suppressed, storm = false, nil, false
+  local fired, suppressed, storm, reach = false, nil, false, 0
   if rec.cross then
-    fired, suppressed, storm = accept_cross(opts, rec.cross, st, blocked, rec.camera)
+    local cand
+    fired, suppressed, storm, cand, reach = accept_cross(opts, rec.cross, st, blocked, rec.camera)
   end
   -- every failure this frame can produce carries the crossing fields with it
   local function fields(f)
@@ -883,7 +919,12 @@ local function finish_portal(rec, active, ambiguous, winner_name)
         rec.cross.distance, rec.cross.on_plane, rec.cross.crossed
       f.plane_step, f.cross_candidate, f.cross_fired, f.cross_mode =
         rec.cross.step, rec.cross.cross_candidate == true, fired, rec.cross.cross_mode
+      -- I-1: the direction of the pass is REPORTED, never filtered: the caller maps forward to
+      -- side B and backward to side A, and teleports back with the negated offset it stored
+      -- (PLAN_CROSSING.md section I-2). The plane geometry stays symmetric.
+      f.cross_front_to_back = rec.cross.front_to_back
       if suppressed then f.cross_suppressed = suppressed end
+      if suppressed == "cross_band" then f.cross_reach = reach end
       if storm then f.cross_storm = true end
     end
     -- section J: whose picture this is and whose decision it was
@@ -1106,6 +1147,19 @@ end
 --   cover_back   = 0.25,               fraction of the portal size the coverage sample sits
 --                                      before the crossing point (main.COVER_BACK)
 --   cross_cooldown = 1,                frames after a fired crossing in which none may fire
+--   cross_band = 0,                    cm; after a crossing has fired, a crossing BACK over the
+--                                      same plane is refused until the camera is this far past it
+--                                      (PLAN_CROSSING.md section I-3). It is a distance, not an
+--                                      epsilon: a portal that follows the player leaves the camera
+--                                      at a FIXED distance from the plane, and only you know that
+--                                      number. 0 (the default) leaves the rule off; with the rule
+--                                      off a boundary jitter fires every other frame and ends as
+--                                      cross_storm instead. Reported as cross_suppressed =
+--                                      "cross_band". Note the size of the number: a band BIGGER
+--                                      than the depth a teleport leaves the player at makes that
+--                                      portal ONE-WAY, because the crossing back can never fire
+--                                      until the player has first walked that deep away from the
+--                                      plane. cross_reach is reported so you can see the depth
 --   cross_window = 90, cross_limit = 5,
 --                                      the storm bound: more accepted crossings than cross_limit
 --                                      inside cross_window frames stops the firing and sets

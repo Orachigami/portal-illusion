@@ -1,4 +1,4 @@
-# Portal crossing plan (batches A, B, C and D executed - J-5, the destination, still your decision)
+# Portal crossing plan (batches A, B, C, D and E executed - I-4 and J-5 still your decision)
 
 Goal: a teleport fires only when the camera really passes through the portal
 aperture. Today's "cross on plane" trigger also fires when the camera crosses
@@ -222,26 +222,49 @@ Your tradeoff is real, and the leak you describe has a specific cause:
 
 ## I. Backward motion: teleport back with the exact inverse
 
-- **I-1:** no direction filter in `portal` (main.lua:52 stays symmetric); report
-  `front_to_back`, and the caller maps forward -> `side = B`, backward -> `side = A`.
-- **I-2:** the reverse teleport is the **negated stored offset** (`last_teleport` kept by
-  the caller), never a fresh computation. Recomputing it while the portal has also moved
-  drifts the player by a few cm per round trip, and after several round trips the view
-  no longer matches.
-- **I-3:** standing at the boundary jitters forward/back. Require the camera to be at least
-  `opts.cross_band` cm past the plane before the reverse may fire. For a portal that follows
-  the player the camera lands at a FIXED distance from the plane, so this band is a chosen
-  distance in cm - not a relative epsilon like `PLANE_EPS`.
-- **I-4:** "keeping camera position" has two readings that need DIFFERENT fixes, and I
-  cannot settle it from the code:
-  - (a) the camera is not the player. `portal.read_camera()` reads only
-    `wl_get_camera_position()` (portal.lua:188-194), so a player who moves backwards while
-    the camera does not move produces NO crossing event at all. Fix: accept `opts.player_position`
-    and feed `plane_state` from it, using the camera only for projection and the coverage
-    test.
-  - (b) the aperture's on-screen shape really stays constant while the player backs up.
-    Then no geometric crossing happened and nothing should fire; the stale view is a
-    rendering problem, not a trigger problem.
+**Executed (batch E, 2026-12-11 +01:00, offline only - no game test):** I-1 and I-3 are
+in the seam, I-2 stays a caller rule, and I-4 is still open because it needs the live
+answer to "(a) or (b)?".
+
+- **I-1 done:** the plane test stays symmetric and `portal.update` reports
+  `result.cross_front_to_back` (nil on a frame whose segment did not pass the plane). No
+  direction is ever filtered, so the caller can map forward -> `side = B` and backward ->
+  `side = A` from one field.
+- **I-2 open (caller):** the reverse teleport is the NEGATED offset the caller stored for
+  the forward one. `portal` cannot hold that offset: it is the CALLER'S teleport, and a
+  portal may be crossed by a script that teleports differently. What the seam can do, and
+  does, is report the direction and refuse a reverse crossing it cannot trust (I-3). A test
+  that asserted "three round trips land within 1e-6 of the start" would be testing the
+  caller's own arithmetic, so it is not in the suite; the drift risk is documented instead.
+- **I-3 done:** `opts.cross_band` (cm, default **0** = rule off, because the depth a teleport
+  leaves the player at is a number only you know - not an epsilon). A crossing that FIRES
+  arms the band on the side it left the camera on and resets the reach to that frame's depth;
+  every later frame deepens the reach to the deepest `|distance|` seen on that side; a
+  candidate that comes BACK from the armed side is refused while that reach is under the
+  band, reported as `cross_suppressed = "cross_band"` with `cross_reach` beside it. Two
+  consequences the plan did not state, both tested:
+  - the band is **one-directional**. It blocks the pass back, never a second pass in the
+    same direction, so an alternating jitter still fires every other frame and ends as
+    `cross_storm`. The band is not a substitute for the storm bound, and the suite asserts
+    that.
+  - the reach is a MEASUREMENT, so it accumulates even for a portal blocked by arbitration
+    (J-3), and it is dropped by `portal_moved`, `reanchor` and `portal.reset_plane` along
+    with the rest of the plane half: it is measured against a plane that may have moved.
+  - the SIZE of the band matters: bigger than the depth the teleport leaves the player at,
+    and that portal is effectively ONE-WAY - the crossing back can never fire until the player
+    has first walked that deep away from the plane. `cross_reach` is reported so the depth you
+    are actually getting is visible. This is the other reason the default is 0: it is the landing
+    depth, and only you know it.
+- **I-4 open:** unchanged, and it cannot be settled offline. If the camera is not the player
+  then `portal.read_camera()` sees no motion at all and no crossing event exists to fix;
+  `opts.player_position` would be the lever, and it is NOT implemented here because
+  implementing it before knowing which reading is true would put a wrong position into
+  `plane_state` for the whole group - `update_all` reads one camera for every portal, so a
+  per-portal player position is a different shape of input, not a one-line option.
+  Fact for whichever reading turns out true: `portal.read_camera()` reads only
+  `wl_get_camera_position()` (portal.lua:188-194), so under (a) a player who moves backwards
+  while the camera does not move produces NO crossing event at all - there is nothing in the
+  current input to correct.
 
 | 19 | a teleport jumps the camera: the segment prev -> now spans the world | a crossing can fire for EVERY portal whose plane lies between the old and the new camera position, including portals nowhere near either | a teleport invalidates plane state for ALL portals; `step > max_step` means NO crossing that frame (§ J) |
 | 20 | two portals are both fullscreen at the same moment | both write their own chain; which image you see is the engine's layer order, not depth | per-frame arbitration: nearest strictly-in-front wins, losers get `set_chain_visible(false)` (§ J) |
@@ -317,7 +340,9 @@ is a per-portal condition and has no global meaning.
   **Done (batch A)**, together with `tools/build_bundle.lua`'s header line and the
   DOCUMENTATION.md section "Crossing the portal plane".
 - **src/portal.lua**: per-portal state, `cross_mode`, edge callbacks, updated
-  header doc for the option list and the callbacks.
+  header doc for the option list and the callbacks. **Done (batches B and C)**, and
+  batch E added `cross_band` to the same state entry (`band_side`, `band_reach`) plus
+  `cross_front_to_back` in the result.
 - **src/portal.lua (arbitration)**: ownership is GLOBAL per frame, so a per-portal
   `portal.update` call cannot decide it. Decision: add `portal.update_all({ portals =
   {...} })` that runs the cheap test first (plane + coverage only, no box writes) for
@@ -386,7 +411,17 @@ be measured as covering it, because on that frame the camera is already past its
 that has never drawn has no chain, so `set_chain_visible` reports false honestly instead of
 pretending it hid something.
 
-1. cross the plane 5 portal-widths outside the polygon -> no crossing fires.
+**Batch E status:** the reverse band, 2 tests, 14 checks. One portal, `cross_mode = "aperture"`
+so the coverage test is out of the way and only the plane and the state are exercised: the
+forward crossing fires, the crossing back 5 cm past the plane is refused with
+`cross_suppressed = "cross_band"` and `cross_reach = 40` beside it, a pass in the SAME
+direction is not refused, and coming back from 60 cm deep (band 50) earns the crossing. The
+second test pins the default (`cross_band = 0`, the crossing back fires) and shows what an
+alternating boundary jitter ends as when the band is off: `cross_storm`, because the storm
+bound is the only thing left holding it. Item 16 of this list (three round trips within
+1e-6) is NOT in the suite: the round trip is the CALLER's arithmetic, not the seam's -
+`portal` does not teleport and does not keep the caller's offset, so a test for it would
+test the test. Item 17 (`opts.player_position`) is unimplemented, on purpose: see § I-4.
 2. cross through the polygon, camera facing it, far away -> fires with
    `inside = true`, `coverage.covers_viewport = false` (so strict mode does NOT
    fire; assert the mode difference explicitly).

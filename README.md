@@ -199,7 +199,11 @@ back, and stops on the first mismatch.
       after a fire (`cross_cooldown`), refuses a step above `max_step` (a player teleport, `cross_suppressed =
       "step_span"`), and stops after `cross_limit` accepted crossings inside `cross_window` frames
       (`cross_storm`). Pass `portal_moved = true` on the frame where you move the point props, or call
-      `WF.portal.reset_plane("PRJ_")`, to re-anchor that state. `on_fullscreen` now fires once when the image
+      `WF.portal.reset_plane("PRJ_")`, to re-anchor that state. `cross_front_to_back` says which way the
+      segment passed the plane (reported, never filtered), and `cross_band = 50` refuses a crossing BACK
+      over the same plane until the camera has been that many cm past it (`cross_suppressed = "cross_band"`,
+      `cross_reach` says how deep it got) - the lever for the jitter when you stand at the boundary after
+      a teleport. `on_fullscreen` now fires once when the image
       STARTS covering the screen and `on_fullscreen_exit` when it stops, so one pass cannot teleport you again
       on the next frame. `WF.main.cross_test` is the same test for a caller that keeps its own state
       (DOCUMENTATION.md section 5).
