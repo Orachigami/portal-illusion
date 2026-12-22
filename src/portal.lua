@@ -258,7 +258,7 @@ local function pos_tol(p)
   return 4 * main.FLOAT_EPS * math.max(math.abs(p.x), math.abs(p.y), math.abs(p.z), 1)
 end
 
--- J-5, the destination: the portal TRAVELS (PLAN_CROSSING.md section J-5).
+-- the destination: the portal TRAVELS.
 -- Adds the world vector `offset` (cm) to every point prop, so the aperture keeps its shape,
 -- its size and its normal and only its PLACE changes - which is why the offset is a vector and
 -- not a distance. Every prop is resolved AND read BEFORE the first write, so a name that cannot
@@ -366,7 +366,7 @@ function portal.ensure_chain(prefix, pool, opts)
                   pool = pool, used = 0 }
   if partial then chain.partial = true end
   if spawned then
-    -- a new render target starts with the screen size (TASKS 2026-12-04 #6),
+    -- a new render target starts with the screen size,
     -- in layout units: screen / ui_scale
     local vp = portal.layout_size()
     if vector.is_finite(vp.width) and vector.is_finite(vp.height) then
@@ -454,7 +454,7 @@ function portal.apply_chain(result, opts)
   return true, chain
 end
 
--- H-2: the COMMITTED state of a fullscreen portal (PLAN_CROSSING.md section H). Every
+-- the COMMITTED state of a fullscreen portal. Every
 -- pool box gets IDENTITY_PARAMS, so the intersection of the chain is exactly the viewport
 -- rect and the render target fills it: no sliver of the real world is possible at either
 -- edge of the illusion, and the coverage cannot flicker, because the chain is BINARY -
@@ -673,11 +673,7 @@ local function discover_points(opts)
 end
 
 -- ------------------------------------------------------------- crossing state
--- portal.cache describes the PROPS. The crossing state is kept apart, under the same
--- key (layer_name .. "|" .. prefix), because a chain can be rebuilt from the game while
--- the state must never be invented from it: a portal whose state is gone re-anchors on
--- the next frame and cannot fire a crossing there (PLAN_CROSSING.md section G, "a brand new
--- portal must not fire on frame 1").
+-- The first camera sample after a reset anchors the plane without firing.
 portal.cross_state = {}
 function portal.cross_key(opts)
   local lname = (opts and opts.layer) or portal.config.layer_name
@@ -692,6 +688,7 @@ function portal.reset_plane(prefix, opts)
   local st = portal.cross_state[lname .. "|" .. (prefix or "PRJ_")]
   if not st then return false end
   st.prev_camera, st.last_sign, st.cooldown, st.cross_frames = nil, 0, 0, {}
+  st.pending_aperture = nil
   st.frames, st.band_side, st.band_reach = 0, 0, 0
   return true
 end
@@ -709,25 +706,19 @@ end
 
 local CROSS_MODES = { ["aperture+cover"] = true, ["aperture"] = true, ["plane"] = true }
 
--- Ownership is GLOBAL per frame, so a per-portal call cannot decide it (PLAN_CROSSING.md
--- section J). portal.update_all measures every portal, decides who owns the screen, and only
--- then lets the winner draw. The record holds the last winner so ownership can be sticky
--- (J-4). It is state, so portal.clear_cache() drops it with the rest.
+-- Remember the previous winner for each arbitration group.
 portal.ownership = {}
 
--- The pure part: this frame's plane test, measured against the position the state remembers.
--- Runs BEFORE main.solve on purpose: the crossing frame is usually the edge-on sliver where
--- the solve refuses to build a chain, and the crossing must still be decided.
+-- Sample before projection so a degenerate frame can still trigger a crossing.
 local function cross_geometry(opts, points, camera, st, viewport, projection_opts)
   if not (camera and camera.position) then
-    st.prev_camera = nil        -- a lost camera must not become a giant step
+    st.prev_camera, st.pending_aperture = nil, nil
     return nil
   end
-  local mode = opts.cross_mode or "aperture+cover"
-  if not CROSS_MODES[mode] then mode = "aperture+cover" end
+  local mode = CROSS_MODES[opts.cross_mode] and opts.cross_mode or "aperture"
   local prev = opts.prev_camera or st.prev_camera
   if opts.portal_moved or opts.reanchor then
-    -- the plane moved (portal_moved) or the player teleported (reanchor, J-0): the stored
+    -- the plane moved (portal_moved) or the camera jumped (reanchor): the stored
     -- camera position and the stored side mean nothing any more, so both are dropped, the
     -- reverse band goes with them (it is measured against a plane that has moved), and the
     -- state re-anchors from this frame
@@ -735,7 +726,7 @@ local function cross_geometry(opts, points, camera, st, viewport, projection_opt
     st.band_side, st.band_reach = 0, 0
   end
   local actual = camera.position
-  local frames = math.max(0, math.floor(tonumber(opts.cross_frames) or 1))
+  local frames = math.max(0, math.floor(tonumber(opts.cross_frames) or 0))
   local endpoint = actual
   if prev and frames > 0 then
     endpoint = { x = actual.x + (actual.x - prev.x) * frames,
@@ -750,46 +741,42 @@ local function cross_geometry(opts, points, camera, st, viewport, projection_opt
   end
   local x = main.cross_test(points, crossing_camera, prev, projection_opts, viewport,
     { cover_back = opts.cover_back })
-  if not x then return nil end
+  if not x then st.pending_aperture = nil; return nil end
+  -- Fixed portal only. Use roundoff tolerance, independent of gameplay buffers.
+  -- Keep the original geometric aperture test and exact-plane hit memory.
+  if opts.fixed_plane_sync ~= false and mode == "aperture" and frames == 0 then
+    local e = math.max(1e-10 * x.portal_size, 1e-14 * math.max(1,
+      math.abs(actual.x), math.abs(actual.y), math.abs(actual.z)))
+    local d, p = x.distance, x.prev_distance
+    x.eps, x.on_plane = e, math.abs(d) < e
+    x.crossed = p ~= nil and ((p <= -e and d >= e) or (p >= e and d <= -e))
+  end
+  -- For a stationary aperture, retain the last actual intersection until
+  -- the camera exits the tolerance zone. A retreat consumes it silently.
+  if mode == "aperture" and frames == 0 and prev and not opts.prev_camera then
+    if x.hit then
+      st.pending_aperture = { hit=x.hit, inside=x.inside, hit_margin=x.hit_margin,
+        front_to_back=x.front_to_back }
+    end
+    if not x.on_plane then
+      local side = x.distance > 0 and 1 or -1
+      local h = st.pending_aperture
+      if not x.hit and h and st.last_sign == -side and h.front_to_back == (side < 0) then
+        x.hit, x.inside, x.hit_margin = h.hit, h.inside, h.hit_margin
+        x.front_to_back, x.deferred_hit = h.front_to_back, true
+      end
+      st.pending_aperture = nil
+    end
+  else
+    st.pending_aperture = nil
+  end
   x.cross_mode, x.camera_position, x.predicted_position, x.prediction_frames = mode, actual, endpoint, frames
   return x
 end
 
--- Silent bounded frame history; global access is intentional for in-game inspection.
-PORTAL_DEBUG = PORTAL_DEBUG or { enabled = false, limit = 300, frames = {} }
-local function debug_frame(opts, camera, result, name)
-  local d = PORTAL_DEBUG
-  if not (d.enabled or (opts and opts.debug == true)) then return end
-  d.limit = math.max(1, math.floor(tonumber(opts and opts.debug_limit) or d.limit or 300))
-  d.frames = d.frames or {}
-  local x = result and result.predicted_position ~= nil and result or nil
-  local pos = camera and camera.position
-  local actual = pos and { x = pos.x, y = pos.y, z = pos.z } or nil
-  local predicted = x and x.predicted_position
-  d.frames[#d.frames + 1] = { name = name, camera = actual,
-    predicted = predicted and { x = predicted.x, y = predicted.y, z = predicted.z },
-    prediction_frames = x and x.prediction_frames,
-    plane_distance = result and result.plane_distance, crossed = result and result.crossed_plane,
-    candidate = result and result.cross_candidate, fired = result and result.cross_fired,
-    suppressed = result and result.cross_suppressed, status = result and result.status,
-    code = result and result.code }
-  while #d.frames > d.limit do table.remove(d.frames, 1) end
-end
-function portal.debug_clear()
-  PORTAL_DEBUG.frames = {}
-end
-function portal.debug_enable(limit)
-  PORTAL_DEBUG.enabled = true
-  if limit then PORTAL_DEBUG.limit = math.max(1, math.floor(tonumber(limit) or 300)) end
-  return PORTAL_DEBUG
-end
-function portal.debug_disable()
-  PORTAL_DEBUG.enabled = false
-end
-
 -- What the geometry and the state say for this frame, WITHOUT advancing anything: arbitration
 -- must know which portal the player is passing through before it decides who owns the picture
--- (J-3), so this half is read-only. Returns side, candidate, state_suppressed.
+-- so this half is read-only. Returns side, candidate, state_suppressed.
 local function crossing_read(opts, x, st)
   local side = 0
   if not x.on_plane then side = (x.distance > 0) and 1 or -1 end
@@ -808,14 +795,14 @@ local function crossing_read(opts, x, st)
   elseif x.cross_mode == "aperture+cover" then
     candidate = candidate and x.inside and covered
   end
-  -- I-3: the REVERSE band, computed for every frame and returned as the fourth value (accept_cross
+  -- the REVERSE band, computed for every frame and returned as the fourth value (accept_cross
   -- stores it). A crossing that comes back FROM the side the last accepted crossing left the camera
   -- on (st.band_side) is refused until that side has been reached at least opts.cross_band deep.
   -- The measure is the DEEPEST |distance| seen on that side, not this frame's: a camera that walked
   -- 100 cm into the view and then creeps back to the plane has earned the crossing, while one the
   -- teleport parked 30 cm past the plane and that then shuffles back has not - that shuffle is the
   -- jitter. The band is a distance in cm, not an epsilon, because for a portal that follows the
-  -- player the camera lands at a FIXED distance from the plane (PLAN_CROSSING.md section I-3); 0,
+  -- player the camera lands at a FIXED distance from the plane; 0,
   -- the default, leaves the rule off. Reported as cross_suppressed = "cross_band".
   local band = opts.cross_band or 0
   local from = 0
@@ -854,9 +841,9 @@ end
 
 -- Advances the state and applies the ownership block, once the winner is known: the reverse
 -- band above, the cooldown, the storm bound and the re-anchor for the next frame. Returns
--- fired, suppressed, storm, candidate. The state still advances for a blocked portal, because
+-- fired, suppressed, storm, reach. The state still advances for a blocked portal, because
 -- which side the camera is on and where it was last frame are facts, not decisions; only the
--- firing is refused, and a blocked portal is not counted in the storm window (J-3).
+-- firing is refused, and a blocked portal is not counted in the storm window.
 local function accept_cross(opts, x, st, blocked, camera)
   st.frames = st.frames + 1
   local side, candidate, suppressed, reach = crossing_read(opts, x, st)
@@ -866,20 +853,20 @@ local function accept_cross(opts, x, st, blocked, camera)
   local storm = false
   local fired = (candidate and not suppressed and not blocked) and true or false
   if fired then
-    local kept, window = {}, (opts.cross_window or 90)
+    local kept, window = {}, (opts.cross_window or 1)
     for i = 1, #(st.cross_frames or {}) do
       if st.frames - st.cross_frames[i] < window then kept[#kept + 1] = st.cross_frames[i] end
     end
-    if #kept >= (opts.cross_limit or 5) then
+    if #kept >= (opts.cross_limit or 1) then
       storm, suppressed = true, "storm"
       fired = false
     else
-      st.cooldown = (opts.cross_cooldown or 1)
+      st.cooldown = (opts.cross_cooldown or 0)
       kept[#kept + 1] = st.frames
     end
     st.cross_frames = kept
   end
-  -- I-3: an ACCEPTED crossing arms the band for the side it left the camera on, and the reach
+  -- an ACCEPTED crossing arms the band for the side it left the camera on, and the reach
   -- restarts at this frame's depth. Only a fire arms it: the band models the teleport at the
   -- boundary, so a crossing that was refused must not leave the band remembering it happened.
   if fired then
@@ -891,7 +878,7 @@ local function accept_cross(opts, x, st, blocked, camera)
   -- the cooldown counts frames AFTER the fire, so it is consumed only on a frame that
   -- did not fire: cross_cooldown = 1 holds the next frame, 0 holds none.
   if not fired and st.cooldown > 0 then st.cooldown = st.cooldown - 1 end
-  return fired, suppressed or blocked, storm, candidate, reach
+  return fired, suppressed or blocked, storm, reach
 end
 
 -- One frame of the portal, unprotected (see portal.update for the options).
@@ -914,13 +901,11 @@ local function fullscreen_edges(rec)
   res.fullscreen_committed = st.fullscreen_committed
 end
 
--- Half 1, the read: the points, the shape and what this frame says, WITHOUT firing anything
--- the caller could act on. Ownership has to be decided before anything is drawn, so
--- measure_portal has no callbacks and no game writes.
-local function measure_portal(opts, camera, viewport)
+-- A single stationary portal can dispatch before solving the UI.
+local function measure_portal(opts, camera, viewport, single)
   opts = opts or {}
   local key = portal.cross_key(opts)
-  local rec = { opts = opts, camera = camera, viewport = viewport, key = key,
+  local rec = { opts = opts, camera = camera, key = key,
                 name = opts.name or key }
   local names = discover_points(opts)
   if #names < 3 then
@@ -943,21 +928,31 @@ local function measure_portal(opts, camera, viewport)
   rec.st, rec.points, rec.names = st, points, names
   -- copy: the caller's options table is reused between runs, so values derived
   -- from the current resolution must not be stored in it
-  rec.options = {}
-  for k, v in pairs(opts.options or {}) do rec.options[k] = v end
-  rec.options.model = portal.ui_model(rec.options.model, viewport)
-  rec.projection_opts = opts.projection or
+  local options = {}
+  for k, v in pairs(opts.options or {}) do options[k] = v end
+  options.model = portal.ui_model(options.model, viewport)
+  local projection_opts = opts.projection or
     { type = "perspective", fov_deg = 90, near = projection.DEFAULT_NEAR }
   -- The crossing runs BEFORE main.solve on purpose: the crossing frame is usually the
-  -- edge-on sliver, where the solve refuses to build a chain (PLAN_CROSSING.md section B).
-  rec.cross = cross_geometry(opts, points, camera, st, viewport, rec.projection_opts)
-  rec.candidate, rec.crossing, rec.covers_screen, rec.depth = false, false, false, nil
-  if rec.cross then
-    local side, candidate, state_suppressed = crossing_read(opts, rec.cross, st)
-    rec.candidate, rec.crossing = candidate == true, candidate and not state_suppressed
+  -- edge-on sliver, where the solve refuses to build a chain.
+  rec.cross = cross_geometry(opts, points, camera, st, viewport, projection_opts)
+  rec.covers_screen = false
+  if rec.cross and not single then
+    local _, candidate, suppressed = crossing_read(opts, rec.cross, st)
+    rec.crossing = candidate and not suppressed
   end
-  rec.result = main.solve({ points = points, camera = camera, projection = rec.projection_opts,
-                            viewport = viewport, options = rec.options })
+  -- Single stationary portal has no ownership contest. Dispatch before the
+  -- UI solve and reuse the decision in finish_portal. Never advance twice.
+  if single and opts.fixed_plane_sync ~= false and rec.cross and rec.cross.prediction_frames == 0
+      and rec.cross.cross_mode == "aperture" and not opts.portal_offset and not opts.on_plane_cross then
+    local a = {}
+    rec.early = a
+    a.fired, a.suppressed, a.storm, a.reach =
+      accept_cross(opts, rec.cross, st, nil, camera)
+    if a.fired and opts.on_cross then opts.on_cross(rec.cross) end
+  end
+  rec.result = main.solve({ points = points, camera = camera, projection = projection_opts,
+                            viewport = viewport, options = options })
   rec.result.point_names = names
   rec.pool = portal.pool_for_points(#names)
   if rec.result.status == "ok" then
@@ -965,7 +960,7 @@ local function measure_portal(opts, camera, viewport)
     -- loop says it instead and the caller still knows the size of its chain
     rec.result.pool_size = rec.pool
     if rec.cross then
-      -- J-1: a portal can own the picture only when the CURRENT camera measures full coverage,
+      -- a portal can own the picture only when the CURRENT camera measures full coverage,
       -- the plane is strictly in front (not on it) and nothing of it is behind the eye. A portal
       -- the player has already passed can never win, and that is what keeps the loop from
       -- answering for a portal behind the camera.
@@ -980,7 +975,7 @@ end
 
 -- Half 2, the decision and the write, run once the winner is known. `active` means this portal
 -- owns the picture, or that nobody does so it may draw its own shape; `ambiguous` refuses the
--- teleport for every candidate this frame (J-1) and a loser does not fire (J-3).
+-- teleport for every candidate this frame and a loser does not fire.
 local function finish_portal(rec, active, ambiguous, winner_name)
   local opts, st, result = rec.opts, rec.st, rec.result
   if not st then return result end
@@ -1001,9 +996,11 @@ local function finish_portal(rec, active, ambiguous, winner_name)
     and not (contested and ambiguous)
     and (not rec.crossing or rec.cross_owner ~= false)
   local fired, suppressed, storm, reach = false, nil, false, 0
-  if rec.cross then
-    local cand
-    fired, suppressed, storm, cand, reach = accept_cross(opts, rec.cross, st, blocked, rec.camera)
+  if rec.early then
+    local a = rec.early
+    fired, suppressed, storm, reach = a.fired, a.suppressed, a.storm, a.reach
+  elseif rec.cross then
+    fired, suppressed, storm, reach = accept_cross(opts, rec.cross, st, blocked, rec.camera)
   end
   -- every failure this frame can produce carries the crossing fields with it
   local function fields(f)
@@ -1015,9 +1012,7 @@ local function finish_portal(rec, active, ambiguous, winner_name)
       f.predicted_position = rec.cross.predicted_position
       f.prediction_frames = rec.cross.prediction_frames
       f.camera_position = rec.cross.camera_position
-      -- I-1: the direction of the pass is REPORTED, never filtered: the caller maps forward to
-      -- side B and backward to side A, and teleports back with the negated offset it stored
-      -- (PLAN_CROSSING.md section I-2). The plane geometry stays symmetric.
+      -- Direction is reported for both passes.
       f.cross_front_to_back = rec.cross.front_to_back
       if suppressed then f.cross_suppressed = suppressed end
       if suppressed == "cross_band" then f.cross_reach = reach end
@@ -1030,12 +1025,7 @@ local function finish_portal(rec, active, ambiguous, winner_name)
     if blocked and winner_name then f.suppressed_by = winner_name end
   end
   fields(result)
-  -- J-5 snapshot, taken BEFORE the callbacks: the frame applies the vector it WAS CALLED WITH.
-  -- A caller that negates its own offset table inside on_cross - the round trip, one vector
-  -- flipped per pass, which is how a stored vector is usually kept - must not change what THIS
-  -- frame moves; it flips the next frame. A portal_offset that is not three finite numbers is
-  -- reported on every frame from now on: that is a configuration error, and saying so is
-  -- cheaper than letting a portal sit still while the player keeps teleporting.
+  -- A callback may negate the offset for the return trip. Snapshot it first.
   local offset, offset_err
   if opts.portal_offset ~= nil then
     offset = vector.to3(opts.portal_offset)
@@ -1048,14 +1038,9 @@ local function finish_portal(rec, active, ambiguous, winner_name)
     -- on_plane_cross keeps its old meaning: the RAW plane test, no aperture test, no state.
     -- on_cross is the ACCEPTED crossing: filtered by cross_mode, by the state and by ownership.
     if rec.cross and rec.cross.crossed and opts.on_plane_cross then opts.on_plane_cross(rec.cross) end
-    if fired and opts.on_cross then opts.on_cross(rec.cross) end
+    if fired and not rec.early and opts.on_cross then opts.on_cross(rec.cross) end
   end
-  -- J-5: the portal moves. Only a crossing that was ACCEPTED travels, so a portal that lost the
-  -- frame (J-3) never moves and neither does a candidate whose teleport was refused by a near
-  -- tie (J-1). It runs after the callbacks, so the caller has teleported the player before the
-  -- props jump, and before anything else this frame returns. The state re-anchors because the
-  -- SEAM moved the plane itself: no next frame may measure an old camera against a new plane
-  -- (PLAN_CROSSING.md section G-1 - here that rule is the seam's business, not the caller's).
+  -- Only accepted crossings can move the point props.
   local move
   if fired and offset and opts.move_portal ~= false then
     local mv, me = portal.move_points(rec.names, offset, opts)
@@ -1077,17 +1062,16 @@ local function finish_portal(rec, active, ambiguous, winner_name)
       st.arbitration_hidden = true
       return result
     end
-    -- all points behind the view: hide the chain instead of leaving a stale picture,
-    -- unless the fullscreen latch is CLOSED: an identity chain has no stale picture, it
-    -- IS the illusion, and a frame the solver cannot draw must not end it
-    -- (PLAN_CROSSING.md section H-2).
-    if result.code == "not_visible" and result.behind_camera == #rec.points then
-      result.behind = true
-      if not opts.keep_visible_behind and not st.fullscreen_committed then
-        result.hidden = portal.set_chain_visible(opts.prefix or "PRJ_", false, opts)
-      end
-      if opts.on_behind then opts.on_behind(result) end
+    -- At an angle the entire aperture can clip away while some vertices
+    -- remain in front of the camera. Never retain a released fullscreen
+    -- image while waiting for the next drawable polygon.
+    local behind = result.code == "not_visible" and result.behind_camera == #rec.points
+    if behind then result.behind = true end
+    if (behind or (st.force_apply and result.code == "not_visible"))
+        and not opts.keep_visible_behind and not st.fullscreen_committed then
+      result.hidden = portal.set_chain_visible(opts.prefix or "PRJ_", false, opts)
     end
+    if behind and opts.on_behind then opts.on_behind(result) end
     if st.fullscreen_committed and opts.commit_fullscreen ~= false then
       local cc, info = portal.commit_chain(opts.prefix or "PRJ_", opts, rec.pool)
       if cc then result.committed_boxes = info.boxes else result.commit_error = info.code end
@@ -1104,7 +1088,7 @@ local function finish_portal(rec, active, ambiguous, winner_name)
   -- the chain, and the EXIT edge is the frame that writes the real shape back.
   fullscreen_edges(rec)
   if not active then
-    -- J-2: the loser must be told to stop drawing. One visibility call per loser is cheaper
+    -- the loser must be told to stop drawing. One visibility call per loser is cheaper
     -- than writing IDENTITY_PARAMS into every box of its pool, and both are reversible: the pool
     -- is still there, so a loser that wins the next frame costs no spawns. Its edge was still
     -- computed above, so the latch itself does not get stuck while it is not drawing.
@@ -1118,7 +1102,7 @@ local function finish_portal(rec, active, ambiguous, winner_name)
     st.arbitration_hidden = false
   end
   if st.fullscreen_committed and opts.commit_fullscreen ~= false then
-    -- H-2: while COMMITTED every pool box holds IDENTITY_PARAMS, so the intersection of
+    -- while COMMITTED every pool box holds IDENTITY_PARAMS, so the intersection of
     -- the chain is exactly the viewport rect and the image fills it. The shape this frame
     -- solved is deliberately NOT written - that is what removes the sliver of the real
     -- world at both edges of the illusion (and costs writes, not spawns).
@@ -1149,10 +1133,10 @@ end
 -- Half 3, ownership. Only portals that cover the screen from THIS camera can conflict: a portal
 -- that covers nothing draws its own shape, which is what a window is, and the drawing order then
 -- decides nothing that matters. Among candidates the nearest one wins, and ownership is STICKY
--- until another portal is closer by more than arbitrate_band (J-4), so two portals at nearly the
+-- until another portal is closer by more than arbitrate_band, so two portals at nearly the
 -- same depth cannot alternate frame by frame. When the gap is inside the band the picture is
 -- still decided - the recorded owner draws - but the teleport is refused for every candidate,
--- because nobody can know which aperture the player would pass through (J-1).
+-- because nobody can know which aperture the player would pass through.
 -- A portal the player is passing through owns the picture for that frame whatever its coverage
 -- measures: at the crossing frame the camera is already past its plane, so coverage cannot see
 -- it, and that is exactly the frame where the wrong image would be shown.
@@ -1247,39 +1231,14 @@ local function arbitrate(recs, group, band)
   return winner, screen_ambiguous or crossing_ambiguous, #cand
 end
 
--- The single-portal case of the same three halves: nothing can be contested, so the portal owns
--- the picture and may fire.
 local function update_unprotected(opts)
-  opts = opts or {}
-  local profile = opts.profile == true and type(os.clock) == "function"
-  local started = profile and os.clock() or nil
-  local camera_started = started
   local camera = opts.camera or portal.read_camera()
-  local camera_seconds = profile and (os.clock() - camera_started) or nil
-  local viewport_started = profile and os.clock() or nil
   local viewport = opts.viewport or portal.read_viewport()
-  local viewport_seconds = profile and (os.clock() - viewport_started) or nil
-  local measure_started = profile and os.clock() or nil
-  local rec = measure_portal(opts, camera, viewport)
-  local measure_seconds = profile and (os.clock() - measure_started) or nil
-  local finish_started = profile and os.clock() or nil
-  local result = finish_portal(rec, true, false, nil)
-  local finish_seconds = profile and (os.clock() - finish_started) or nil
-  local update_seconds = profile and (os.clock() - started) or nil
-  if profile then
-    result.profile = {
-      camera_s = camera_seconds,
-      viewport_s = viewport_seconds,
-      measure_s = measure_seconds,
-      finish_s = finish_seconds,
-      update_s = update_seconds,
-      overhead_s = math.max(0, update_seconds - camera_seconds - viewport_seconds - measure_seconds - finish_seconds),
-    }
-  end
-  return result
+  local rec = measure_portal(opts, camera, viewport, true)
+  return finish_portal(rec, true, false, nil)
 end
 
--- One frame for several portals (PLAN_CROSSING.md section J): measure every candidate first,
+-- One frame for several portals: measure every candidate first,
 -- decide who owns the picture, then write. The camera and the viewport are read ONCE, and every
 -- option not given per portal is inherited from the outer table, so one frame costs one camera
 -- read and one viewport read for the whole group.
@@ -1330,7 +1289,7 @@ local function run_all(input)
     if not ok then res = fail("engine", { code = "engine_error", message = tostring(res) }) end
     out.portals[i] = res
     if not active then out.hidden_by[#out.hidden_by + 1] = recs[i].name end
-    -- J-5: which portal's props actually moved this frame. More than one name is possible
+    -- which portal's props actually moved this frame. More than one name is possible
     -- (a portal that covers nothing is active too), so this is a list, never a single name.
     if res.portal_move then
       out.moved = out.moved or {}
@@ -1342,179 +1301,14 @@ local function run_all(input)
   return out
 end
 
--- The single in-game entry point: read the scene, solve, write the pool.
--- opts = {
---   layer        = "Portal UI Layer",  UI layer of THIS portal; found or spawned (UILayer)
---   prefix       = "PRJ_",            box / render target names, searched only below the layer
---   point_names  = {...}              or automatic point_001, point_002, ... (N >= 3)
---   point_prefix = "point_",           for the automatic search
---   points_parent = "My Portal",      optional: search the points only below this object
---   projection   = { type = "perspective", fov_deg = 90, near = 0.01 },
---   options      = {...}, color, image_options, verify,
---   keep_visible_behind = false,       true: do not hide the portal when all points are
---                                      behind the view (it keeps its last written shape)
---   cross_frames = 1,                   predict this many frames along camera motion for crossing
---                                      tests; 0 disables prediction. Camera is always the reference
---   debug = false, debug_limit = 300,   opt into bounded diagnostic history for this portal
---   prev_camera = {x,y,z},             camera position of an earlier frame, OVERRIDES the
---                                      position portal remembers (that is how a caller
---                                      re-anchors after a teleport); without it the stored
---                                      one is used, so the loop is stateful now
---   portal_moved = true,               the frame where YOU moved the point props: the
---                                      crossing is suppressed and the state re-anchors from
---                                      this camera (measuring an old camera against a plane
---                                      that moved is meaningless - PLAN_CROSSING.md section G)
---   portal_offset = {x,y,z},           cm. The portal TRAVELS: when a crossing is ACCEPTED, this
---                                      world vector is added to the position of EVERY point prop,
---                                      so the aperture keeps its shape, size and normal and only
---                                      its place changes (PLAN_CROSSING.md section J-5, the
---                                      destination: move the portal, do not spawn one). It moves
---                                      only for the portal whose crossing fired, AFTER the callbacks
---                                      (the caller has teleported the player by then), and the
---                                      crossing state re-anchors on the spot: the seam moved the
---                                      plane, so no next frame may measure an old camera against
---                                      it. Reported as result.portal_move = {points, offset,
---                                      verified, max_error}; with it the caller must NOT pass
---                                      portal_moved = true on the next frame (that costs a
---                                      second dead frame).
---   move_portal = true,                the toggle for portal_offset: false keeps the portal where
---                                      it is - the one-end portal. The vector stays configured, so
---                                      flipping the switch does not mean recomputing it.
---   max_step     = cm,                 a step above this is a teleport: no crossing for a
---                                      segment that spans one (PLAN_CROSSING.md section J). Default
---                                      4 * portal_size; false turns the rule off, the result
---                                      still reports plane_step
---   cross_mode   = "aperture+cover",   which geometry counts: "plane" is the sign change
---                                      alone, "aperture" adds the hit point inside the
---                                      polygon, the default adds the coverage test (see
---                                      main.cross_test); "aperture+cover" is the DEFAULT and
---                                      is STRICTER than before this option existed
---   cover_back   = 0.25,               fraction of the portal size the coverage sample sits
---                                      before the crossing point (main.COVER_BACK)
---   cross_cooldown = 1,                frames after a fired crossing in which none may fire
---   cross_band = 0,                    cm; after a crossing has fired, a crossing BACK over the
---                                      same plane is refused until the camera is this far past it
---                                      (PLAN_CROSSING.md section I-3). It is a distance, not an
---                                      epsilon: a portal that follows the player leaves the camera
---                                      at a FIXED distance from the plane, and only you know that
---                                      number. 0 (the default) leaves the rule off; with the rule
---                                      off a boundary jitter fires every other frame and ends as
---                                      cross_storm instead. Reported as cross_suppressed =
---                                      "cross_band". Note the size of the number: a band BIGGER
---                                      than the depth a teleport leaves the player at makes that
---                                      portal ONE-WAY, because the crossing back can never fire
---                                      until the player has first walked that deep away from the
---                                      plane. cross_reach is reported so you can see the depth
---   cross_window = 90, cross_limit = 5,
---                                      the storm bound: more accepted crossings than cross_limit
---                                      inside cross_window frames stops the firing and sets
---                                      result.cross_storm
---   on_plane_cross = function(info),   the RAW plane test (unchanged meaning): fires on a
---                                      sign change between the two camera positions, before
---                                      projection, so it also works in a degenerate sliver
---                                      frame. info is the main.cross_test table.
---   on_cross = function(cross),        the ACCEPTED crossing: on_plane_cross's geometry,
---                                      filtered by cross_mode, by the state (the last definite
---                                      side, cooldown, storm bound) and by max_step /
---                                      portal_moved. cross carries hit, t, hit_margin, inside,
---                                      coverage, front_to_back, verdict. The teleport itself,
---                                      and which side the player is on, stay the caller's:
---                                      portal.reset_plane(prefix) is what it needs for that.
---   on_behind = function(result),      called on every run in which all points are behind
---                                      the view (also when keep_visible_behind is true)
---   on_fullscreen = function(result),  legacy option ignored; latch is rendering-only
---                                      (before it fired on every covering frame, which let
---                                      one pass teleport repeatedly - PLAN_CROSSING.md section H-3)
---   on_fullscreen_exit = function(result),
---                                      ONCE when it stops covering the screen: the end of the
---                                      illusion, the place to restore the real shape
---   cover_enter  = 0.999,              the latch ENTERS when the projected aperture covers
---                                      this fraction of the viewport AREA (result.cover_ratio)
---   cover_exit   = 0.995,              and EXITS below this: TWO thresholds, so a measurement
---                                      that jitters between them cannot flap the illusion on
---                                      and off. main.solve's fills_screen boolean is not used
---                                      for this, its tolerance is 1e-6, one hair, which is
---                                      exactly what flaps (PLAN_CROSSING.md section H-1).
---                                      cover_exit must stay below cover_enter.
---   commit_fullscreen = true,          while the latch is CLOSED every pool box is written
---                                      with IDENTITY_PARAMS (portal.commit_chain), so the
---                                      chain's intersection is exactly the viewport rect, the
---                                      image fills it, and no sliver of the real world is
---                                      possible at either edge: the chain is BINARY, full
---                                      cover or the actual shape. The shape the frame solved
---                                      is NOT written; the cost is writes, not spawns
---                                      (PLAN_CROSSING.md section H-2). false keeps the solved
---                                      shape on the boxes and the latch only decides the
---                                      callbacks and the fields.
---   name = "Portal A",                 the name arbitration reports for this portal; the state
---                                      key (layer .. "|" .. prefix) is used when it is not given
---   reanchor = true,                   the frame right after the PLAYER teleported (J-0): the
---                                      stored position would measure a segment that spans the
---                                      jump, so it is dropped and the state re-anchors from this
---                                      frame. portal.update_all applies it to EVERY portal of the
---                                      group, which is the point: after a teleport no portal may
---                                      answer from a memory of where the camera was before it.
---   camera, viewport                   an override for the read; portal.update_all reads them
---                                      ONCE for the whole group and a portal that gives its own
---                                      keeps it.
--- }
--- Returns the main.solve result with added point_names and pool_size, plus the crossing
--- fields (plane_distance, camera_on_plane, crossed_plane = the raw sign change, plane_step,
--- cross_candidate (the geometry said yes before the state filtered it), cross_fired,
--- cross_mode, cross_suppressed = why a candidate was filtered out, cross_storm) and the
--- fullscreen fields (cover_ratio, fullscreen_enter / fullscreen_exit edges, fullscreen_committed,
--- committed_boxes = the boxes held at identity this frame, commit_error); hidden/behind when the
--- chain was hidden; the ownership fields (covers_screen = this portal covers the screen from the
--- CURRENT camera and is strictly in front, owns_screen = it may draw and fire, depth = |distance|
--- in cm, ambiguous_portal, suppressed_by = whose decision it was); on error the failing result
--- with point_names kept. A game-function error is returned as code "engine_error" with the
--- original message, so a broken prop never stops the caller's frame.
+-- Run once per rendered frame. The callback owns any scene changes.
 function portal.update(opts)
-  -- Keep the actual input for diagnostics, including the camera read from the game.
-  local used_camera = opts and opts.camera
-  local ok, r = pcall(function()
-    if used_camera == nil then used_camera = portal.read_camera() end
-    local effective = {}
-    for k, v in pairs(opts or {}) do effective[k] = v end
-    effective.camera = used_camera
-    return update_unprotected(effective)
-  end)
-
-  if ok then
-    debug_frame(opts, used_camera, r, opts and opts.name)
-    return r
-  end
-
-  local result = fail("engine", { code = "engine_error", message = tostring(r) })
-  debug_frame(opts, used_camera, result, opts and opts.name)
-  return result
+  local ok, result = pcall(update_unprotected, opts or {})
+  if ok then return result end
+  return fail("engine", { code = "engine_error", message = tostring(result) })
 end
--- One frame for several portals. A single-portal loop cannot answer "which portal's picture am
--- I looking at", because that question needs all of them measured first (PLAN_CROSSING.md
--- section J). input = {
---   portals = { { layer, prefix, name, point_names, options, on_cross, ... }, ... },
---                                      every portal, in the order the results come back
---   -- anything else in input is inherited by every portal that does not give its own value:
---   -- projection, options, cover_enter / cover_exit, the callbacks, camera, viewport
---   group = "default",                 the ownership record, so two independent groups cannot
---                                      answer for each other
---   arbitrate_band = 20,               cm. Two candidates closer than this cannot be told apart
---                                      from here: the recorded owner keeps drawing, so the picture
---                                      does not flicker (J-4), and the teleport is refused for
---                                      every candidate (J-1)
---   arbitrate = true,                  false keeps the old behaviour: nothing is hidden and every
---                                      portal fires, so the engine's drawing order decides. It
---                                      defaults to true only when more than one portal is given,
---                                      so a single portal costs nothing extra.
--- }
--- Returns { status = "ok", portals = { the per-portal results, in the order given }, winner,
--- winner_key, depth, candidates, ambiguous, hidden_by = the names hidden this frame, group, band,
--- camera_position, viewport }. Only the winner's callbacks fire; every other candidate reports
--- suppressed_by = the winner's name and is hidden in the same frame (J-2, J-3). A portal that
--- covers nothing is not a candidate: it draws its own shape, which is what a window is, so it is
--- not hidden and its callbacks run as usual. The camera and the viewport are read once for the
--- whole group; the cost of the pass is one extra projection per extra portal, not one extra
--- spawn, and a loser is not written at all.
+
+-- Group updates defer callbacks until ownership is resolved.
 function portal.update_all(input)
   local ok, r = pcall(run_all, input)
   if ok then return r end

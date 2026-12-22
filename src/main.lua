@@ -9,7 +9,7 @@
 --                            camera position vs the portal plane (pure geometry)
 --   main.cross_test(points, camera, prev_pos, projection, viewport)
 --                            does the camera pass THROUGH the portal, not merely through
---                            its plane (see PLAN_CROSSING.md section B)
+--                            its plane
 --
 -- The game loop is not here: src/portal.lua reads the camera and the points,
 -- calls main.solve and writes the UI (portal.update / portal.apply).
@@ -259,7 +259,7 @@ function main.solve(input)
     -- the polygon is already clipped to the viewport, so equal area = full cover
     fills_screen = cover_area >= viewport_area * (1 - main.FULLSCREEN_TOL),
     -- the same measurement as a NUMBER: a latch that ENTERS at one threshold and EXITS
-    -- at another needs the ratio, not the boolean (PLAN_CROSSING.md section H-1)
+    -- at another needs the ratio, not the boolean
     cover_area = cover_area,
     cover_ratio = cover_area / viewport_area,
     polygon = poly,

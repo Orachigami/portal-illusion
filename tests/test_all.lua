@@ -1250,7 +1250,7 @@ test("task 6: a new UIRenderTarget gets RenderWidth/RenderHeight = screen size a
 end)
 
 -- ------------------------------------------------------------ portal crossing geometry
--- main.plane_state fields + main.cross_test (PLAN_CROSSING.md section B). World convention:
+-- main.plane_state fields + main.cross_test. World convention:
 -- yaw 0 looks along +x, z is up, distances are cm.
 
 local function portal_rect(cx, cy, cz, hy, hz)
@@ -1269,7 +1269,7 @@ test("crossing: the plane alone fires outside the aperture, cross_test does not"
   local prev = { x = 460, y = 800, z = 0 }          -- 8 portal widths to the side
   local cam = { position = { x = 540, y = 800, z = 0 }, rotation = { pitch = 0, yaw = 0, roll = 0 } }
   local pl = main.plane_state(pts, cam.position, prev)
-  check(pl.crossed == true, "the plane alone fires (the false trigger this batch fixes)")
+  check(pl.crossed == true, "the plane alone fires")
   near(pl.step, 80, 1e-9, "step in cm")
   check(pl.normal ~= nil and math.abs(vector.len3(pl.normal) - 1) < 1e-12, "unit normal reported")
   local x = main.cross_test(pts, cam, prev, PROJOPT, VP)
@@ -1345,7 +1345,7 @@ test("crossing: the eps floor stops a camera at rest from flapping sides", funct
     if main.plane_state(pts, p, q).crossed then none = none + 1 end
   end
   check(none == 0, "20 jittered frames fire nothing (" .. none .. ")")
-  main.FLOAT_EPS = 0                       -- what the code did before this batch
+  main.FLOAT_EPS = 0                       -- disable coordinate scaling
   local before = 0
   for k = 1, 20 do
     local p = k % 2 == 0 and a or b
@@ -1373,11 +1373,11 @@ test("crossing: a segment that spans a teleport still passes geometry (the calle
   local x = main.cross_test(pts, cam_x(510, 0), { x = -1500, y = 0, z = 0 }, PROJOPT, VP)
   near(x.step, 2010, 1e-9, "step is reported so a caller can reject the frame")
   check(x.crossed == true and x.inside == true and x.verdict == true,
-    "documented risk: geometry alone cannot see that the segment spans a teleport (PLAN_CROSSING.md section J)")
+    "documented risk: geometry alone cannot see that the segment spans a teleport")
 end)
 
 -- ------------------------------------------------------------ crossing state in the loop
--- portal.update's own state: PLAN_CROSSING.md sections D-2, D-3, D-7 and G (batch B).
+-- Per-portal crossing state.
 
 local function cross_fake(pts, names)
   local fake = cases.fake_engine()
@@ -1400,9 +1400,6 @@ local function walker(fake, cam, defaults)
     local opts = {
       layer = "Portal UI Layer",
       prefix = "PRJ_",
-      -- These existing tests assert the original observed-segment behavior.
-      -- Prediction is covered separately with explicit cross_frames values.
-      cross_frames = 0,
     }
     for src = 1, 2 do
       local extra = src == 1 and defaults or per_call
@@ -1424,12 +1421,14 @@ test("loop: on_cross fires for the aperture, not for the side of the portal", fu
   check(r1.cross_fired == false and r1.cross_suppressed == nil, "frame 1 has no previous camera")
   local r2 = go(540, 0, 0, count())
   check(r2.crossed_plane == true and r2.cross_fired == true, "the pass through the aperture fires")
-  check(r2.cross_mode == "aperture+cover", "the strict predicate is the default")
+  check(r2.cross_mode == "aperture", "the default requires an aperture hit")
   near(r2.plane_step, 80, 1e-9, "step")
   local r3 = go(560, 0, 0, count())
   check(r3.cross_fired == false, "one pass does not fire again on the next frame")
   -- the same camera now passes the SIDE of the portal: the plane test fires, the loop does not
+  go(560, 220, 0, count())  -- move outside the opening before crossing back
   local r4 = go(460, 220, 0, count())
+  check(not r4.cross_fired, "the return through the extended plane misses the aperture")
   local r5 = go(540, 220, 0, count())
   check(r5.crossed_plane == true, "the raw plane test fires beside the aperture")
   check(r5.cross_fired == false and r5.cross_suppressed == nil, "not a candidate: nothing suppressed")
@@ -1439,10 +1438,53 @@ test("loop: on_cross fires for the aperture, not for the side of the portal", fu
   cases.uninstall()
 end)
 
+test("stationary defaults: actual camera, exact stop, early dispatch and reversals", function()
+  portal.clear_cache()
+  local fake, cam = cross_fake(portal_rect(500, 0, 0, 200, 150))
+  local events = ""
+  local solve = main.solve
+  main.solve = function(...)
+    events = events .. "S"
+    return solve(...)
+  end
+  local go = walker(fake, cam, { on_cross = function() events = events .. "C" end })
+  go(480)
+  local near_plane = go(499.99)
+  local stop = go(500)
+  local retreat = go(499.99)
+  go(500)
+  local through = go(500.01)
+  local reverse = go(499.99)
+  main.solve = solve
+  check(near_plane.prediction_frames == 0 and not near_plane.cross_fired, "no lead")
+  check(stop.camera_on_plane and not retreat.cross_fired, "touching and retreating stays put")
+  check(through.cross_fired and reverse.cross_fired, "both directions work near the plane")
+  check(events == "SSSSSCSCS", "one callback before each crossing solve: " .. events)
+  for i = 1, 10 do
+    check(go(i % 2 == 1 and 501 or 499).cross_fired, "rapid return " .. i)
+  end
+  cases.uninstall()
+end)
+
+test("prediction and viewport coverage remain opt-in", function()
+  portal.clear_cache()
+  local fake, cam = cross_fake(portal_rect(500, 0, 0, 200, 150))
+  local go = walker(fake, cam, { cross_frames = 1 })
+  go(460)
+  local predicted = go(490)
+  check(predicted.cross_fired and predicted.predicted_position.x == 520, "one-frame lead")
+  portal.clear_cache()
+  go = walker(fake, cam, { cross_mode = "aperture+cover" })
+  go(460, 0, 180)
+  local away = go(540, 0, 180)
+  check(away.crossed_plane and not away.cross_fired, "strict coverage rejects a rear view")
+  cases.uninstall()
+end)
+
 test("loop: a camera that stalls in the dead zone and pushes through still fires", function()
   portal.clear_cache()
   local fake, cam = cross_fake(portal_rect(500, 0, 0, 200, 150))   -- eps 0.5 cm
-  local go, fired = walker(fake, cam), 0
+  local go, fired = walker(fake, cam, { fixed_plane_sync = false }), 0
   local function cb() return { on_cross = function() fired = fired + 1 end } end
   local r1 = go(480, 0, 0, cb())
   check(r1.camera_on_plane == false, "a definite side is stored")
@@ -1456,7 +1498,7 @@ test("loop: a camera that stalls in the dead zone and pushes through still fires
   cases.uninstall()
 end)
 
-test("loop: on_fullscreen fires on ENTER only, on_fullscreen_exit on EXIT", function()
+test("loop: fullscreen edges change rendering without invoking callbacks", function()
   portal.clear_cache()
   local fake, cam = cross_fake(portal_rect(500, 0, 0, 2000, 1500))
   local go, enter, exit_edge = walker(fake, cam), 0, 0
@@ -1472,10 +1514,10 @@ test("loop: on_fullscreen fires on ENTER only, on_fullscreen_exit on EXIT", func
   cases.uninstall()
 end)
 
-test("loop: the reverse pass is held by the cooldown unless you ask for none", function()
+test("loop: explicit cooldown holds the reverse pass", function()
   portal.clear_cache()
   local fake, cam = cross_fake(portal_rect(500, 0, 0, 20, 15))    -- 40x30 cm, limit 200 cm
-  local go, fired = walker(fake, cam), 0
+  local go, fired = walker(fake, cam, { cross_cooldown = 1 }), 0
   local function cb() return { on_cross = function() fired = fired + 1 end } end
   go(460, 0, 0, cb())
   local r2 = go(540, 0, 0, cb())
@@ -1506,7 +1548,7 @@ test("loop: a segment that spans a teleport is refused, a moved portal re-anchor
   near(r2.plane_step, 1000, 1e-9, "step")
   check(r2.crossed_plane == true, "the raw test fires across the jump")
   check(r2.cross_fired == false and r2.cross_suppressed == "step_span",
-    "the loop refuses a segment that spans a teleport (PLAN_CROSSING.md section J)")
+    "the loop refuses a segment that spans a teleport")
   check(go(1540, 0, 0).cross_fired == false, "and no crossing is invented on the next frame either")
   -- now the points move to a new plane, and the caller says so
   for k = 1, #pts do
@@ -1568,12 +1610,12 @@ test("loop: the crossing state is per portal, and reset_plane drops it", functio
   check(keys == 2, "one state entry per portal (" .. keys .. "), not one for the camera")
   portal.reset_plane("PRJ_", { layer = "Portal A" })
   local r2a = portal.update({ layer = "Portal A", prefix = "PRJ_", point_names = names_a })
-  check(r2a.cross_fired == false, "after reset_plane the next frame cannot fire (G-3)")
+  check(r2a.cross_fired == false, "after reset_plane the next frame cannot fire")
   check(chain_ok(fake, "Portal B", "PRJ_", rb.frame_count, rb.pool_size), "portal B untouched")
   cases.uninstall()
 end)
 
--- The fullscreen latch and the COMMIT band: PLAN_CROSSING.md sections H-1 / H-2 (batch C).
+-- Fullscreen latch and commit band.
 -- 100 cm from the camera with fov 90 and a 1920x1080 viewport, 1 cm of the portal plane is
 -- 9.6 px, so a plane-parallel rectangle of half-extents (150, 200) cm centred at y = 200r - 250
 -- is clipped by the viewport borders to a width of exactly 200r cm: the coverage measurement
@@ -1676,8 +1718,7 @@ test("loop: a COMMITTED chain is not hidden by a frame the solver cannot draw", 
   cases.uninstall()
 end)
 
--- Batch D: the arbitration pass, PLAN_CROSSING.md section J. Two portals that both cover the
--- screen from the same camera cannot both answer for it, so the frame has to measure all of them
+-- Two portals can cover the same screen. Measure both
 -- before anything is drawn. The rects below are exactly the frustum size at their own depth, so
 -- each covers the whole viewport: the only difference between two of them is depth.
 local function frustum_rect(d) return portal_rect(d, 0, 0, d, d * VH / VW) end
@@ -1719,7 +1760,7 @@ function()
     "the winner's latch ENTER is recorded; no fullscreen callback fires")
   check(a.committed_boxes == a.pool_size, "the winner drew the illusion, at identity")
   check(b.owns_screen == false and b.covers_screen == true, "B covers the screen but does not own it")
-  check(b.fullscreen_enter == true and eB == 0, "its edge is computed, its callback is not called (J-3)")
+  check(b.fullscreen_enter == true and eB == 0, "its edge is computed, its callback is not called")
   check(b.committed_boxes == nil, "a loser is hidden, not written: nothing is written for it")
   check(b.hidden == true and b.suppressed_by == "A", "hidden, and it says whose decision it was")
   check(fake.objects["PB_1"].visible == false and fake.objects["PA_1"].visible ~= false,
@@ -1727,7 +1768,7 @@ function()
   cases.uninstall()
 end)
 
-test("arbitration: a near tie refuses the teleport and keeps the picture (J-1, J-4)", function()
+test("arbitration: a near tie refuses the teleport and keeps the picture", function()
   portal.clear_cache()
   local fake, cam = cross_fake(frustum_rect(100), PA)
   for k, p in ipairs(frustum_rect(105)) do local o = fake.new("Point", PB[k]); o.pos = p end
@@ -1834,7 +1875,7 @@ function()
   cases.uninstall()
 end)
 
-test("arbitration: a player teleport re-anchors every portal of the group (J-0)", function()
+test("arbitration: a player teleport re-anchors every portal of the group", function()
   portal.clear_cache()
   local fake, cam = cross_fake(frustum_rect(100), PA)
   for k, p in ipairs(frustum_rect(200)) do local o = fake.new("Point", PB[k]); o.pos = p end
@@ -1928,14 +1969,14 @@ end)
 
 
 -- ------------------------------------------------------------ section I: the reverse band
--- I-3: after a crossing has teleported the player, standing at the boundary jitters: the next
+-- after a crossing has teleported the player, standing at the boundary jitters: the next
 -- frame reads the camera a few cm past the plane, the frame after that reads it back on the far
 -- side of the plane, and a fresh crossing fires for it. The band is the caller's lever: a
 -- crossing BACK is refused until the camera has been cross_band cm deep on the side it was sent
 -- to. It is a distance in cm because for a portal that follows the player that depth is a
 -- fixed number only the caller knows.
 
-test("crossing: the reverse band refuses the crossing back until the walk earns it (I-3)", function()
+test("crossing: the reverse band refuses the crossing back until the walk earns it", function()
   portal.clear_cache()
   local fake, cam = cross_fake(portal_rect(500, 0, 0, 200, 150), PA)
   portal.ensure_chain("PA_", portal.pool_for_points(4), UI)
@@ -1959,7 +2000,7 @@ test("crossing: the reverse band refuses the crossing back until the walk earns 
     "the crossing back is a candidate, and the band keeps it from firing")
   check(r.cross_suppressed == "cross_band", "refused by the band, not by the cooldown or the step")
   near(r.cross_reach, 40, 1e-9, "the result says how deep the camera got on that side: 40 cm")
-  check(r.cross_front_to_back ~= fwd, "the direction of the pass is reported (I-1)")
+  check(r.cross_front_to_back ~= fwd, "the direction of the pass is reported")
   cam.x = 560
   r = portal.update(o)                 -- frame 5: back through the plane, forward again
   check(r.cross_fired == true and fired == 2, "the band does not block the forward direction")
@@ -1976,7 +2017,7 @@ test("crossing: with no cross_band the crossing back fires, and the jitter ends 
   portal.ensure_chain("PA_", portal.pool_for_points(4), UI)
   local fired, storm = 0, false
   local o = popts("PA_", PA, { cross_mode = "aperture", cross_cooldown = 0,
-    cross_frames = 0,
+    cross_window = 90, cross_limit = 5,
     on_cross = function() fired = fired + 1 end })
   cam.x = 460
   portal.update(o)
@@ -1987,7 +2028,7 @@ test("crossing: with no cross_band the crossing back fires, and the jitter ends 
   r = portal.update(o)
   check(r.cross_fired == true and fired == 2, "5 cm past the plane: the crossing back fires anyway")
   check(r.cross_suppressed == nil, "cross_band = 0 is the default: the rule is off, the old behaviour")
-  -- the same jitter left unbounded is exactly what batch B's storm bound catches, so the
+  -- the same jitter left unbounded is exactly what the configured storm bound catches, so the
   -- result says so instead of firing forever
   for i = 1, 12 do
     cam.x = (i % 2 == 0) and 540 or 460
@@ -1999,9 +2040,8 @@ test("crossing: with no cross_band the crossing back fires, and the jitter ends 
   cases.uninstall()
 end)
 
--- ------------------------------------------------------------ J-5: the portal travels
--- PLAN_CROSSING.md section J-5 is decided: the destination is not a second portal, it is this
--- one moved by an offset the loop applies the frame the crossing is accepted.
+-- ------------------------------------------------------------ the portal travels
+-- Apply the offset only after an accepted crossing.
 
 test("portal travel: an accepted crossing moves every point prop and re-anchors the state", function()
   portal.clear_cache()
@@ -2024,7 +2064,7 @@ test("portal travel: an accepted crossing moves every point prop and re-anchors 
   cam.x = 560
   r = portal.update(o)
   check(r.plane_step == nil and r.crossed_plane == false and r.cross_fired == false,
-    "the frame after a move cannot fire: the seam re-anchored its own state (G-1)")
+    "the frame after a move cannot fire: the seam re-anchored its own state")
   near(math.abs(r.plane_distance), 40, 1e-9, "and the plane is measured where the props now are")
   cam.x = 640
   r = portal.update(o)
@@ -2037,8 +2077,7 @@ end)
 test("portal travel: the frame that travels is drawn from the plane the player passed through", function()
   portal.clear_cache()
   -- a rect lying ALONG the view axis, so the frame that crosses its plane still has points in
-  -- front of the camera: a portal head-on is always behind the camera on its own crossing frame,
-  -- which is why PLAN_CROSSING.md section J notes that the crossing frame usually cannot be drawn.
+  -- front of the camera: a portal head-on is always behind the camera on its own crossing frame.
   local pts = { { x = 400, y = 0, z = -150 }, { x = 900, y = 0, z = -150 },
                 { x = 900, y = 0, z = 150 }, { x = 400, y = 0, z = 150 } }
   local fake, cam = cross_fake(pts, PA)

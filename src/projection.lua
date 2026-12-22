@@ -24,7 +24,7 @@ projection.MIN_WIDTH_PX = 0.25    -- px, thinner polygons are treated as degener
 -- Default near plane for perspective. The portal is a UI cut-out, not geometry
 -- clipped by the renderer, so the visible part is everything in front of the
 -- eye (depth > 0). A near plane of 10 cm cut away most of the portal when the
--- camera was a few cm from the portal plane (TASKS 2026-12-04 #1). A tiny
+-- camera was a few cm from the portal plane. A tiny
 -- positive near keeps the division safe and changes nothing measurable.
 projection.DEFAULT_NEAR = 0.01
 projection.MAX_POINTS = 64

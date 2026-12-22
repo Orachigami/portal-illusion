@@ -1,81 +1,81 @@
--- Regression smoke test for the example frame script. It verifies that the
--- crossing callback swaps areas without depending on fullscreen callbacks.
-local objects = {
-  Source = { x = 10, y = 20, z = 30 },
-  Destination = { x = 100, y = 200, z = 300 },
-  offset = { ValueX = "5", ValueY = "6", ValueZ = "7" },
-}
-local self_parent, root, offset_prop = {}, {}, objects.offset
-local captured_opts
-local cross_now = false
-local clock_now = 0
-os.clock = function() clock_now = clock_now + 0.001; return clock_now end
-local next_result = { cross_candidate = true, fullscreen_committed = false }
-
-local env = setmetatable({
-  TELEPORT_ENABLED = true,
-  wl_get_object_self_parent = function() return self_parent end,
-  wl_get_object_parent = function(object)
-    assert(object == self_parent)
-    return root
-  end,
-  wl_get_object_below = function(name, parent)
-    assert(name == "Destination Offset" and parent == root)
-    return offset_prop
-  end,
-  wl_get_object_string_option = function(object, key)
-    return object[key]
-  end,
-  wl_set_object_string_option = function(object, key, value)
-    object[key] = value
-  end,
-  wl_get_object = function(name) return objects[name] end,
-  wl_get_object_position = function(object)
-    return { x = object.x, y = object.y, z = object.z }
-  end,
-  wl_set_object_position = function(object, x, y, z)
-    object.x, object.y, object.z = x, y, z
-  end,
-  WF = { portal = { update = function(opts)
-    captured_opts = opts
-    if cross_now then
-      assert(type(opts.on_cross) == "function")
-      opts.on_cross({ crossed = true })
-    end
-    return next_result
-  end } },
-}, { __index = _G })
-
-local function run_frame(cross, result)
-  cross_now = cross
-  next_result = result
-  local chunk, err = loadfile("examples/crossing_area_swap.lua", "t", env)
-  assert(chunk, err)
-  return chunk()
+-- Exercise the built bundle and the actual per-frame script together.
+package.path = "src/?.lua;" .. package.path
+local fake = dofile("tests/cases.lua").fake_engine()
+dofile("dist/game_bundle.lua")
+local update = assert(loadfile("examples/crossing_area_swap.lua"))
+local root = fake.new("Group", "Root")
+local holder = { parent = root }
+local offset = fake.new("Options", "Destination Offset")
+offset.parent = root
+offset.ValueX, offset.ValueY, offset.ValueZ = "5", "6", "7"
+local source = fake.new("Group", "Source")
+local destination = fake.new("Group", "Destination")
+source.pos = { x = 10, y = 20, z = 30 }
+destination.pos = { x = 100, y = 200, z = 300 }
+for i = 0, 7 do
+  local angle = i * math.pi / 4
+  fake.new("Point", "circle_point_" .. i).pos =
+    { x = 500, y = 200 * math.cos(angle), z = 200 * math.sin(angle) }
 end
 
--- A crossing fires with no fullscreen callback present; profile replaces one global table.
-run_frame(false, { cross_candidate = false })
-local profile1 = env.CIRCLE_PORTAL_PROFILE
-assert(type(profile1) == "table" and type(profile1.total_seconds) == "number")
-run_frame(false, { cross_candidate = false })
-local profile2 = env.CIRCLE_PORTAL_PROFILE
-assert(type(profile2) == "table" and profile2 ~= profile1)
-assert(profile2.frame == profile1.frame + 1)
-assert(captured_opts.cross_mode == "aperture")
-assert(captured_opts.on_fullscreen == nil)
+local camera = { x = 480, y = 0, z = 0 }
+function wl_get_camera_position() return camera end
+local yaw = 5
+function wl_get_camera_rotation() return { x = 0, y = 0, z = yaw } end
+function wl_get_object_self_parent() return holder end
+function wl_get_object_string_option(o, k) return o[k] end
+local fail_at
+function wl_set_object_string_option(o, k, v)
+  o[k] = v
+  if fail_at then
+    fail_at = fail_at - 1
+    if fail_at == 0 then error("offset write failed") end
+  end
+end
+local function frame(x)
+  camera.x = x
+  return update()
+end
+local function original()
+  assert(source.pos.x == 10 and source.pos.y == 20 and source.pos.z == 30)
+  assert(destination.pos.x == 100 and destination.pos.y == 200 and destination.pos.z == 300)
+  assert(offset.ValueX == "5" and offset.ValueY == "6" and offset.ValueZ == "7")
+end
 
-run_frame(true, { cross_candidate = true })
-assert(objects.Source.x == 15 and objects.Source.y == 26 and objects.Source.z == 37)
-assert(objects.Destination.x == 95 and objects.Destination.y == 194 and objects.Destination.z == 293)
-assert(objects.offset.ValueX == "-5" and objects.offset.ValueY == "-6" and objects.offset.ValueZ == "-7")
-assert(env.CIRCLE_PORTAL_MOVED == true)
-assert(env.CIRCLE_PORTAL_CROSS_ARMED == false)
-
--- Movement is handed to the solver on the following frame; a non-crossing
--- observation re-arms the crossing latch independently of fullscreen state.
-run_frame(false, { cross_candidate = false })
-assert(captured_opts.portal_moved == true)
-assert(env.CIRCLE_PORTAL_CROSS_ARMED == true)
-
+assert(frame(480).fullscreen_committed)
+assert(not frame(499).cross_fired)
+assert(not frame(500).cross_fired)
+original()
+local r = frame(501)
+assert(r.cross_fired and not r.fullscreen_committed)
+assert(r.code == "not_visible" and r.behind_camera > 0 and r.behind_camera < 8)
+assert(r.hidden and fake.objects.PRJ_1.visible == false, "stale fullscreen after oblique crossing")
+local held = frame(502)
+assert(not held.cross_fired and fake.objects.PRJ_1.visible == false)
+yaw = 180
+assert(frame(502).status == "ok" and fake.objects.PRJ_1.visible)
+yaw = 0
+assert(source.pos.x == 15 and source.pos.y == 26 and source.pos.z == 37)
+assert(destination.pos.x == 95 and destination.pos.y == 194 and destination.pos.z == 293)
+assert(offset.ValueX == "-5" and offset.ValueY == "-6" and offset.ValueZ == "-7")
+assert(frame(499).cross_fired)
+original()
+assert(frame(498).fullscreen_committed)
+fail_at = 2
+assert(frame(501).code == "engine_error")
+assert(not WF.portal.cross_state["Portal UI Layer|PRJ_"].fullscreen_committed)
+assert(fake.objects.PRJ_1.visible == false)
+original()
+assert(not frame(501).cross_fired)
+offset.ValueZ = "invalid"
+assert(frame(499).code == "engine_error")
+offset.ValueZ = "7"
+original()
+local write = wl_set_object_position
+function wl_set_object_position(o, x, y, z)
+  if o == destination and x ~= 100 then error("destination write failed") end
+  write(o, x, y, z)
+end
+assert(frame(501).code == "engine_error")
+original()
 print("crossing_area_swap: ok")
