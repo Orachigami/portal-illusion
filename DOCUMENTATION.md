@@ -288,12 +288,9 @@ nothing. Between frames only the option values of the used boxes change.
 When the portal polygon covers the whole viewport, all four border edges are
 skipped (the screen clips them), so **no boxes are needed**:
 `frame_count = 0`, `fills_screen = true`. The render target stays a plain
-full-screen layer. `portal.update` writes the zero-frame chain: the render target
-is parented directly under the layer.
-
-`on_fullscreen` fires ONCE when the image STARTS covering the screen and `on_fullscreen_exit`
-when it stops; while that latch is closed the whole chain is held at `IDENTITY_PARAMS`, which
-is the subject of "Fullscreen: the commit band" below.
+full-screen layer. The fixed pool stays in place with unused boxes at identity.
+Read `fullscreen_enter`, `fullscreen_exit` and `fullscreen_committed` on the
+result to follow the rendering state. Only an accepted crossing should swap areas.
 
 ![covering_screen: the polygon covers the viewport, 0 boxes](examples/covering_screen.svg)
 
@@ -326,6 +323,68 @@ frame 1 (relative): XScale=0.075740 YScale=0.269299 RotationOffset=-135.000000
 
 ![near_plane_wall: the near plane cuts the polygon at x = 480 px](examples/near_plane_wall.svg)
 ![floor_behind_camera: camera inside the plane region, points behind it](examples/floor_behind_camera.svg)
+
+### Stationary portal (v5)
+
+Use this setup when the frame stays in place and two environments exchange
+positions. The player and camera keep their world positions during the swap.
+Load the rebuilt bundle once. If you already run `portalUpdate_v5.lua`, it
+performs this update for you. Running both scripts would sample the same frame twice.
+
+**Scene setup.** The v5 game script looks for eight ordered points named
+`circle_point_0` through `circle_point_7`, two area roots named `Source` and
+`Destination`, and a `Destination Offset` prop under the script holder's parent.
+Keep the frame and its points outside the moving roots. Set the prop's string
+options `ValueX`, `ValueY` and `ValueZ` to the initial destination position
+minus the source position in centimetres.
+
+**Integrating your own script.** Supply a `swap_areas()` function that moves
+Source by the stored offset and Destination by its negative, then negates the
+stored offset for the return trip. Return true once both moves and the offset
+update succeed. Restore the original values if an operation fails.
+
+```lua
+local function update_stationary(swap_areas)
+  local layer, prefix = "Portal UI Layer", "PRJ_"
+  local points = {}
+  for i = 0, 7 do points[i + 1] = "circle_point_" .. i end
+  return WF.portal.update{
+    layer = layer, prefix = prefix, point_names = points,
+    cross_mode = "aperture", fixed_plane_sync = true,
+    cross_frames = 0, cross_cooldown = 0, cross_band = 0,
+    cross_window = 1, cross_limit = 1,
+    on_cross = function(cross)
+      if swap_areas() then
+        WF.portal.uncommit(prefix, { layer = layer })
+      end
+    end,
+  }
+end
+
+return update_stationary(swap_areas)
+```
+
+Leave out `portal_offset` and `on_plane_cross` so the swap can run before
+the UI solve. Keep the same layer and prefix across frames. The older
+`examples/crossing_area_swap.lua` uses a separate rearming scheme. When
+adapting it, remove its moved flag and rearming guard. The fixed frame needs
+continuous camera history to recognize an immediate reversal.
+
+**Check the result in game**
+
+| Test | Expected view |
+|---|---|
+| Approach the opening and stop just short | The desert stays active even if the portal fills the screen. |
+| Walk around the frame with the camera outside the opening | The desert stays active. |
+| Rotate the camera through the opening while standing still | The dungeon becomes active. The character remains visible through the opening in the desert. |
+| Let the camera spring back through the opening after a rear approach | The same switch is correct. The character can follow without a second swap. |
+| Pause on the plane, then back away to the starting side | No swap. Continuing through to the opposite side instead should swap once. |
+| Cross and immediately reverse through the opening | One swap per crossing returns the view to the starting area. |
+
+For a missed swap, check `result.cross_suppressed` first. A large camera jump
+can still exceed `max_step`. If `cross_fired` is true, check the area names,
+offset and move results. In the v5 game script, inspect `CIRCLE_PORTAL_HISTORY`
+for up to 90 relevant samples. Set `LOG_EVENTS = false` to silence event logs.
 
 ### Crossing the portal plane
 
@@ -445,11 +504,10 @@ accepted crossing per pass:
   prop spawn at all.
 - `prev_camera` is now an OVERRIDE of what the loop remembers; `portal.reset_plane(prefix)`
   drops the state, and the frame after it cannot fire — that is the price of re-anchoring.
-- `on_fullscreen` fires on the ENTER edge only and `on_fullscreen_exit` on the EXIT edge,
-  so one pass through a fullscreen portal cannot teleport you again on the next frame. The
-  two edges sit at different coverage values, see the next section.
-- An error frame carries the crossing fields (`cross_fired` was decided before projection)
-  but no fullscreen edge: the crossing frame is usually one the solver cannot draw.
+- The loop reports fullscreen edges as result fields. The legacy
+  `on_fullscreen` and `on_fullscreen_exit` options are ignored.
+- A projection failure can still carry a valid crossing. Check `cross_fired`
+  before retrying any game action.
 
 What the exact test catches that "top and bottom of the portal are about the height of the
 screen" does not:
@@ -460,7 +518,7 @@ screen" does not:
 
 The sample is placed **before** the crossing point, never on the plane: on the plane the
 projection is degenerate, and the crossing frame is usually an edge-on sliver — which is
-also why `on_plane_cross` runs before projection in `portal.update`.
+why the loop measures crossing geometry before solving the UI.
 
 ### Fullscreen: the commit band
 
@@ -484,10 +542,9 @@ spawns, because the pool already exists; `committed_boxes` counts the boxes writ
 - `portal.commit_chain(prefix, opts, pool)` does those writes for your own chain. Pass
   `pool = portal.pool_for_points(#points)`; without it the cached chain's pool is used,
   and with no cache either it answers `missing_chain` instead of writing anything.
-- `portal.uncommit(prefix, opts)` writes the real shape on the NEXT frame. If the coverage
-  still measures full, the latch ENTERS again on the frame after that, and `on_fullscreen`
-  fires once more. This is the lever for "end the illusion now": the EXIT edge cannot do
-  it, because a COMMITTED chain keeps measuring full coverage for as long as it is committed.
+- `portal.uncommit(prefix, opts)` clears the latch and requests the solved shape
+  on the next successful apply. With early dispatch this can happen in the same
+  update. A later coverage measurement can commit the chain again.
 - `commit_fullscreen = false` keeps the edges and the fields but writes the solved shape
   every frame, which brings the edge sliver back.
 - A COMMITTED chain is NOT hidden by a frame in which all points are behind the camera: an
@@ -665,6 +722,9 @@ options = {
 | `reanchor` | `false` | the frame right after a PLAYER teleport: the stored position is dropped, and in a `portal.update_all` group this applies to every portal |
 | `name` | the state key | the name arbitration reports for this portal (`suppressed_by`, `hidden_by`, `winner`) |
 | `camera` / `viewport` | — | an override; `portal.update_all` reads them once for the whole group |
+| `fixed_plane_sync` | `false` | Use the stationary plane tolerance and enable early dispatch under the [v5 conditions](DEVELOPER.md#stationary-crossing-order-v5). |
+| `cross_frames` | `1` | Frames of linear camera prediction for crossing only. Use numeric `0` for the measured position. |
+| `debug` / `debug_limit` | `false` / `300` | Record bounded diagnostics in the shared `PORTAL_DEBUG.frames` table. |
 | `cross_mode` | `"aperture+cover"` | `"aperture"` = hit point inside the aperture only, `"plane"` = the sign change alone |
 | `cover_back` | `0.25` | fraction of the portal size the coverage sample sits before the crossing point |
 | `max_step` | `4 × portal size` | a bigger step is a teleport: no crossing for it; `false` turns the rule off |
@@ -672,13 +732,12 @@ options = {
 | `cross_band` | `0` (off) | cm: after a crossing has fired, a crossing BACK over the same plane is refused until the camera has been this deep on the side it was sent to (`cross_suppressed = "cross_band"`, `cross_reach` says the depth). Bigger than the depth the teleport leaves the player at, and the portal becomes ONE-WAY |
 | `cross_window` / `cross_limit` | `90` / `5` | the storm bound: more than `cross_limit` accepted crossings inside `cross_window` frames stops the firing |
 | `cover_enter` | `0.999` | the fullscreen latch ENTERS when `result.cover_ratio` reaches this fraction of the viewport area |
-| `cover_exit` | `0.995` | and EXITS below this: two thresholds so a coverage measurement between them changes nothing |
+| `cover_exit` | `0.995` | and EXITS at or below this: two thresholds so a coverage measurement between them changes nothing |
 | `commit_fullscreen` | `true` | while the latch is closed every pool box is written with `IDENTITY_PARAMS` (see § 4) |
-| `on_plane_cross` | — | the raw sign change between the two camera positions, before projection |
+| `on_plane_cross` | — | raw plane sign change using the configured prediction, dispatched after the solve |
 | `on_cross` | — | the accepted crossing, after the mode filter and the state |
 | `on_behind` | — | called every run with all points behind |
-| `on_fullscreen` | — | called ONCE when the image starts covering the screen (the ENTER edge) |
-| `on_fullscreen_exit` | — | called ONCE when it stops covering the screen (the EXIT edge) |
+| `on_fullscreen` / `on_fullscreen_exit` | ignored | Read `result.fullscreen_enter` and `result.fullscreen_exit` instead. |
 | `group` | `"default"` | the ownership record for one `portal.update_all` call, so two independent groups cannot answer for each other |
 | `arbitrate_band` | `20` cm | ownership is sticky inside this band, and a near tie inside it refuses the teleport (§ 4) |
 | `arbitrate` | `true` when more than one portal is given | `false` keeps the old behaviour: nothing hidden, every portal fires |

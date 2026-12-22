@@ -2214,15 +2214,13 @@ function portal.reset_plane(prefix, opts)
   local st = portal.cross_state[lname .. "|" .. (prefix or "PRJ_")]
   if not st then return false end
   st.prev_camera, st.last_sign, st.cooldown, st.cross_frames = nil, 0, 0, {}
-  st.band_side, st.band_reach = 0, 0
+  st.frames, st.band_side, st.band_reach = 0, 0, 0
   return true
 end
 
--- The other half of the same state entry: the fullscreen latch. Uncommitting writes
--- the solved shape on the NEXT frame instead of the identity chain; if the coverage
--- still measures full, the latch ENTERS again on that frame and on_fullscreen fires a
--- second time. That is the caller's lever for "show the real world now", which the
--- EXIT edge alone cannot give, because a COMMITTED chain stays measurable forever.
+-- The other half of the same state entry: the fullscreen render latch. Uncommitting writes
+-- the solved shape on the NEXT frame instead of the identity chain; coverage may latch again
+-- while still full. The latch stabilizes rendering only and has no teleport callbacks.
 function portal.uncommit(prefix, opts)
   local lname = (opts and opts.layer) or portal.config.layer_name
   local st = portal.cross_state[lname .. "|" .. (prefix or "PRJ_")]
@@ -2258,11 +2256,57 @@ local function cross_geometry(opts, points, camera, st, viewport, projection_opt
     prev, st.last_sign = nil, 0
     st.band_side, st.band_reach = 0, 0
   end
-  local x = main.cross_test(points, camera, prev, projection_opts, viewport,
+  local actual = camera.position
+  local frames = math.max(0, math.floor(tonumber(opts.cross_frames) or 1))
+  local endpoint = actual
+  if prev and frames > 0 then
+    endpoint = { x = actual.x + (actual.x - prev.x) * frames,
+      y = actual.y + (actual.y - prev.y) * frames,
+      z = actual.z + (actual.z - prev.z) * frames }
+  end
+  local crossing_camera = camera
+  if endpoint ~= actual then
+    crossing_camera = {}
+    for k, v in pairs(camera) do crossing_camera[k] = v end
+    crossing_camera.position = endpoint
+  end
+  local x = main.cross_test(points, crossing_camera, prev, projection_opts, viewport,
     { cover_back = opts.cover_back })
   if not x then return nil end
-  x.cross_mode = mode
+  x.cross_mode, x.camera_position, x.predicted_position, x.prediction_frames = mode, actual, endpoint, frames
   return x
+end
+
+-- Silent bounded frame history; global access is intentional for in-game inspection.
+PORTAL_DEBUG = PORTAL_DEBUG or { enabled = false, limit = 300, frames = {} }
+local function debug_frame(opts, camera, result, name)
+  local d = PORTAL_DEBUG
+  if not (d.enabled or (opts and opts.debug == true)) then return end
+  d.limit = math.max(1, math.floor(tonumber(opts and opts.debug_limit) or d.limit or 300))
+  d.frames = d.frames or {}
+  local x = result and result.predicted_position ~= nil and result or nil
+  local pos = camera and camera.position
+  local actual = pos and { x = pos.x, y = pos.y, z = pos.z } or nil
+  local predicted = x and x.predicted_position
+  d.frames[#d.frames + 1] = { name = name, camera = actual,
+    predicted = predicted and { x = predicted.x, y = predicted.y, z = predicted.z },
+    prediction_frames = x and x.prediction_frames,
+    plane_distance = result and result.plane_distance, crossed = result and result.crossed_plane,
+    candidate = result and result.cross_candidate, fired = result and result.cross_fired,
+    suppressed = result and result.cross_suppressed, status = result and result.status,
+    code = result and result.code }
+  while #d.frames > d.limit do table.remove(d.frames, 1) end
+end
+function portal.debug_clear()
+  PORTAL_DEBUG.frames = {}
+end
+function portal.debug_enable(limit)
+  PORTAL_DEBUG.enabled = true
+  if limit then PORTAL_DEBUG.limit = math.max(1, math.floor(tonumber(limit) or 300)) end
+  return PORTAL_DEBUG
+end
+function portal.debug_disable()
+  PORTAL_DEBUG.enabled = false
 end
 
 -- What the geometry and the state say for this frame, WITHOUT advancing anything: arbitration
@@ -2373,14 +2417,8 @@ local function accept_cross(opts, x, st, blocked, camera)
 end
 
 -- One frame of the portal, unprotected (see portal.update for the options).
--- The fullscreen latch, H-1 hysteresis (PLAN_CROSSING.md section H): the latch ENTERS at
--- opts.cover_enter (0.999 of the viewport area) and EXITS at opts.cover_exit (0.995). Two
--- thresholds are the point: main.solve's fills_screen boolean has a 1e-6 tolerance, one hair,
--- and a camera walking near the aperture edge crosses that hair every frame, which is a flicker
--- and a repeated trigger. cover_exit must stay below cover_enter or the band closes and the
--- latch flaps again. allow_cb is false for a portal that does not own the picture (J-3): its
--- edge is still COMPUTED, so the latch cannot get stuck, but its callback is not called.
-local function fullscreen_edges(rec, allow_cb)
+-- The fullscreen latch is render stabilization only. It never triggers teleport callbacks.
+local function fullscreen_edges(rec)
   local opts, st, res = rec.opts, rec.st, rec.result
   local ratio = res.cover_ratio
   if ratio == nil then ratio = res.fills_screen == true and 1 or 0 end
@@ -2396,10 +2434,6 @@ local function fullscreen_edges(rec, allow_cb)
   res.cover_ratio = ratio
   res.fullscreen_enter, res.fullscreen_exit = enter, leave
   res.fullscreen_committed = st.fullscreen_committed
-  if allow_cb then
-    if enter and opts.on_fullscreen then opts.on_fullscreen(res) end
-    if leave and opts.on_fullscreen_exit then opts.on_fullscreen_exit(res) end
-  end
 end
 
 -- Half 1, the read: the points, the shape and what this frame says, WITHOUT firing anything
@@ -2474,12 +2508,20 @@ local function finish_portal(rec, active, ambiguous, winner_name)
   if not st then return result end
   local contested = rec.covers_screen == true
   local blocked = nil
-  if contested and ambiguous then
-    blocked = "ambiguous"
+
+  if rec.cross_ambiguous then
+    blocked = "ambiguous_portal"
+  elseif rec.crossing and rec.cross_owner == false then
+    blocked = "other_portal"
+  elseif contested and ambiguous then
+    blocked = "ambiguous_portal"
   elseif not active then
     blocked = "other_portal"
   end
-  local allow_cb = active and not (contested and ambiguous)
+
+  local allow_cb = active and not rec.cross_ambiguous
+    and not (contested and ambiguous)
+    and (not rec.crossing or rec.cross_owner ~= false)
   local fired, suppressed, storm, reach = false, nil, false, 0
   if rec.cross then
     local cand
@@ -2492,12 +2534,16 @@ local function finish_portal(rec, active, ambiguous, winner_name)
         rec.cross.distance, rec.cross.on_plane, rec.cross.crossed
       f.plane_step, f.cross_candidate, f.cross_fired, f.cross_mode =
         rec.cross.step, rec.cross.cross_candidate == true, fired, rec.cross.cross_mode
+      f.predicted_position = rec.cross.predicted_position
+      f.prediction_frames = rec.cross.prediction_frames
+      f.camera_position = rec.cross.camera_position
       -- I-1: the direction of the pass is REPORTED, never filtered: the caller maps forward to
       -- side B and backward to side A, and teleports back with the negated offset it stored
       -- (PLAN_CROSSING.md section I-2). The plane geometry stays symmetric.
       f.cross_front_to_back = rec.cross.front_to_back
       if suppressed then f.cross_suppressed = suppressed end
       if suppressed == "cross_band" then f.cross_reach = reach end
+      if suppressed == "ambiguous_portal" then f.ambiguous_portal = true end
       if storm then f.cross_storm = true end
     end
     -- section J: whose picture this is and whose decision it was
@@ -2578,7 +2624,7 @@ local function finish_portal(rec, active, ambiguous, winner_name)
   end
   -- The latch runs BEFORE the write on purpose: the ENTER edge is the frame that commits
   -- the chain, and the EXIT edge is the frame that writes the real shape back.
-  fullscreen_edges(rec, allow_cb)
+  fullscreen_edges(rec)
   if not active then
     -- J-2: the loser must be told to stop drawing. One visibility call per loser is cheaper
     -- than writing IDENTITY_PARAMS into every box of its pool, and both are reversible: the pool
@@ -2638,13 +2684,67 @@ local function arbitrate(recs, group, band)
     own = {}
     portal.ownership[group] = own
   end
-  local cand, crossing = {}, nil
+
+  local cand, crossings = {}, {}
   for i = 1, #recs do
-    if recs[i].crossing then crossing = recs[i] end
-    if recs[i].covers_screen then cand[#cand + 1] = recs[i] end
+    local rec = recs[i]
+    if rec.crossing then
+      crossings[#crossings + 1] = rec
+    end
+    if rec.covers_screen then
+      cand[#cand + 1] = rec
+    end
   end
-  if crossing then return crossing, false, #cand end
+
+  -- Crossing ownership is based on the first eligible intersection along the
+  -- tested segment, not the order of the portal list. `t` is supplied by
+  -- main.cross_test; `step` is the length of that same tested segment.
+  local crossing_owner, crossing_ambiguous = nil, false
+  if #crossings > 0 then
+    local function hit_distance(rec)
+      local x = rec.cross
+      if x and vector.is_finite(x.t) and vector.is_finite(x.step) then
+        return x.t * x.step
+      end
+      -- A side-change candidate can lack a raw segment hit. Keep it deterministic,
+      -- but do not treat its current plane distance as a segment intersection.
+      return math.huge
+    end
+
+    table.sort(crossings, function(a, b)
+      local da, db = hit_distance(a), hit_distance(b)
+      if da == db then return a.key < b.key end
+      return da < db
+    end)
+
+    crossing_owner = crossings[1]
+    local first_distance = hit_distance(crossing_owner)
+
+    if #crossings > 1 and first_distance < math.huge then
+      local second_distance = hit_distance(crossings[2])
+      crossing_ambiguous = second_distance < math.huge
+        and (second_distance - first_distance) <= band
+    end
+
+    for i = 1, #recs do
+      recs[i].cross_owner = recs[i] == crossing_owner
+      recs[i].cross_ambiguous = crossing_ambiguous and recs[i].crossing or false
+    end
+  else
+    for i = 1, #recs do
+      recs[i].cross_owner = false
+      recs[i].cross_ambiguous = false
+    end
+  end
+
+  -- A portal being crossed owns the crossing frame even if it no longer measures
+  -- full coverage. If crossing candidates are near-tied, refuse that override.
+  if crossing_owner and not crossing_ambiguous then
+    return crossing_owner, false, #cand
+  end
+
   if #cand == 0 then return nil, false, 0 end
+
   local nearest, second = cand[1], nil
   for i = 2, #cand do
     if cand[i].depth < nearest.depth then
@@ -2653,11 +2753,10 @@ local function arbitrate(recs, group, band)
       second = cand[i]
     end
   end
+
   local winner = nearest
   if own.winner then
     for i = 1, #cand do
-      -- J-4: the challenger must be closer by MORE than the band, otherwise two portals that
-      -- are indistinguishable from here alternate every frame
       if cand[i].key == own.winner and cand[i].depth - nearest.depth <= band then
         winner = cand[i]
         break
@@ -2665,16 +2764,41 @@ local function arbitrate(recs, group, band)
     end
   end
   own.winner = winner.key
-  return winner, second ~= nil and second.depth - nearest.depth < band, #cand
+
+  local screen_ambiguous = second ~= nil and second.depth - nearest.depth < band
+  return winner, screen_ambiguous or crossing_ambiguous, #cand
 end
 
 -- The single-portal case of the same three halves: nothing can be contested, so the portal owns
 -- the picture and may fire.
 local function update_unprotected(opts)
   opts = opts or {}
-  local rec = measure_portal(opts, opts.camera or portal.read_camera(),
-    opts.viewport or portal.read_viewport())
-  return finish_portal(rec, true, false, nil)
+  local profile = opts.profile == true and type(os.clock) == "function"
+  local started = profile and os.clock() or nil
+  local camera_started = started
+  local camera = opts.camera or portal.read_camera()
+  local camera_seconds = profile and (os.clock() - camera_started) or nil
+  local viewport_started = profile and os.clock() or nil
+  local viewport = opts.viewport or portal.read_viewport()
+  local viewport_seconds = profile and (os.clock() - viewport_started) or nil
+  local measure_started = profile and os.clock() or nil
+  local rec = measure_portal(opts, camera, viewport)
+  local measure_seconds = profile and (os.clock() - measure_started) or nil
+  local finish_started = profile and os.clock() or nil
+  local result = finish_portal(rec, true, false, nil)
+  local finish_seconds = profile and (os.clock() - finish_started) or nil
+  local update_seconds = profile and (os.clock() - started) or nil
+  if profile then
+    result.profile = {
+      camera_s = camera_seconds,
+      viewport_s = viewport_seconds,
+      measure_s = measure_seconds,
+      finish_s = finish_seconds,
+      update_s = update_seconds,
+      overhead_s = math.max(0, update_seconds - camera_seconds - viewport_seconds - measure_seconds - finish_seconds),
+    }
+  end
+  return result
 end
 
 -- One frame for several portals (PLAN_CROSSING.md section J): measure every candidate first,
@@ -2708,6 +2832,14 @@ local function run_all(input)
   local winner, ambiguous, candidates = nil, false, 0
   if input.arbitrate ~= false and #recs > 1 then
     winner, ambiguous, candidates = arbitrate(recs, group, band)
+  end
+  if input.arbitrate == false or #recs <= 1 then
+    -- Preserve single-portal behavior. With arbitration disabled, retain the
+    -- legacy behavior that allows each portal to act independently.
+    for i = 1, #recs do
+      recs[i].cross_owner = true
+      recs[i].cross_ambiguous = false
+    end
   end
   local out = { status = "ok", group = group, band = band, portals = {}, candidates = candidates,
                 ambiguous = ambiguous, hidden_by = {}, camera_position = camera and camera.position,
@@ -2743,6 +2875,9 @@ end
 --   options      = {...}, color, image_options, verify,
 --   keep_visible_behind = false,       true: do not hide the portal when all points are
 --                                      behind the view (it keeps its last written shape)
+--   cross_frames = 1,                   predict this many frames along camera motion for crossing
+--                                      tests; 0 disables prediction. Camera is always the reference
+--   debug = false, debug_limit = 300,   opt into bounded diagnostic history for this portal
 --   prev_camera = {x,y,z},             camera position of an earlier frame, OVERRIDES the
 --                                      position portal remembers (that is how a caller
 --                                      re-anchors after a teleport); without it the stored
@@ -2809,7 +2944,7 @@ end
 --                                      portal.reset_plane(prefix) is what it needs for that.
 --   on_behind = function(result),      called on every run in which all points are behind
 --                                      the view (also when keep_visible_behind is true)
---   on_fullscreen = function(result),  ONCE when the image STARTS covering the whole screen
+--   on_fullscreen = function(result),  legacy option ignored; latch is rendering-only
 --                                      (before it fired on every covering frame, which let
 --                                      one pass teleport repeatedly - PLAN_CROSSING.md section H-3)
 --   on_fullscreen_exit = function(result),
@@ -2857,13 +2992,25 @@ end
 -- with point_names kept. A game-function error is returned as code "engine_error" with the
 -- original message, so a broken prop never stops the caller's frame.
 function portal.update(opts)
-  -- game functions raise Lua errors (for example a missing object option);
-  -- they come back as code "engine_error" instead of stopping the caller
-  local ok, r = pcall(update_unprotected, opts)
-  if ok then return r end
-  return fail("engine", { code = "engine_error", message = tostring(r) })
-end
+  -- Keep the actual input for diagnostics, including the camera read from the game.
+  local used_camera = opts and opts.camera
+  local ok, r = pcall(function()
+    if used_camera == nil then used_camera = portal.read_camera() end
+    local effective = {}
+    for k, v in pairs(opts or {}) do effective[k] = v end
+    effective.camera = used_camera
+    return update_unprotected(effective)
+  end)
 
+  if ok then
+    debug_frame(opts, used_camera, r, opts and opts.name)
+    return r
+  end
+
+  local result = fail("engine", { code = "engine_error", message = tostring(r) })
+  debug_frame(opts, used_camera, result, opts and opts.name)
+  return result
+end
 -- One frame for several portals. A single-portal loop cannot answer "which portal's picture am
 -- I looking at", because that question needs all of them measured first (PLAN_CROSSING.md
 -- section J). input = {

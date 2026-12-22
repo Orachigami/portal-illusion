@@ -5,13 +5,29 @@ setup, usage examples, visuals). Developer API reference: `DEVELOPER.md`.
 Frame construction schema: `docs/frame_schema.svg`; per-scene pictures:
 `examples/*.svg`.
 
-Implementation of `TASK.md`. The visible screen projection of a flat 3D portal
+The visible screen projection of a flat 3D portal
 (a rectangle, or any convex polygon given by N ≥ 3 points) is rebuilt from
 nested, clipping UI Vertical Boxes. Each box shows one parallelogram. The
 deepest UI Render Target is visible only where all the boxes overlap.
 
-Status: the pre-refactor build renders correctly, tested live by the user with camera FOV 90; the
-2026-12-10 refactor (`WF.portal.update`, pure-Lua vectors) and the fixed box pool were run in the game by the user on 2026-12-10 18:20 (+01:00) and confirmed.
+## Stationary portals (v5)
+
+For a desert and dungeon linked by a fixed opening, the camera determines which
+environment fills the view. A crossing through the opening swaps the two areas.
+Walking around the frame leaves them in place. If the camera springs back
+through the opening while the character is still in the desert, the viewer
+should see the dungeon with the character visible through the portal.
+
+1. Build and load `dist/game_bundle.lua` once. Check `WF.portal.fixed_plane_v5`.
+2. Run the [stationary portal setup](DOCUMENTATION.md#stationary-portal-v5)
+   once per rendered frame. It uses the measured camera position and allows
+   an immediate reversal. The library default predicts one frame ahead.
+3. Swap the area roots in `on_cross`. Fullscreen coverage controls rendering only.
+
+See [crossing order and state](DEVELOPER.md#stationary-crossing-order-v5)
+for the conditions that allow the swap to run before the UI solve.
+
+## Repository layout
 
 ```
 src/vector.lua          2D/3D vectors, pure Lua everywhere (the engine vector math is not used), atan2
@@ -34,6 +50,7 @@ tools/make_examples.lua -> examples/*.svg + *.txt
 
 ```bash
 lua tests/test_all.lua
+lua tests/test_crossing_area_swap.lua
 ```
 
 ```bash
@@ -183,34 +200,24 @@ back, and stops on the first mismatch.
      `wl_is_object_valid`, so the per-frame cost is one `wl_get_object` call.
    - **Several portals:** give each one its own `layer` (and its points their own parent with `points_parent`).
      The same `prefix` can then be reused, because names are only looked up inside each layer.
-   - **Render target size:** a newly spawned `UIRenderTarget` gets `RenderWidth`/`RenderHeight` = screen size at once.
-     After that they are written only when the value changes.
+   - **Render target size:** a newly spawned `UIRenderTarget` gets `RenderWidth`/`RenderHeight` = the screen
+     size in LAYOUT units (screen / `ui_scale`, so 1920x1080 at scale 1). After that they are written only
+     when the value changes. Whether the game's `RenderWidth` is a layout size or a texture size has not
+     been checked at a UI scale other than 1.
    - `WF.portal.remove_chain("PRJ_", { layer = "Portal UI Layer", remove_layer = false })` cleans up.
    - Game functions are called directly (`wl_get_object(name)`, …): the game's Lua context is shared by every
      script, so no `api` table is needed. An error raised by a game function (or a missing one) is caught by
      `portal.update` and returned as `engine_error` with the original message.
    - **Visibility:** if all points are behind the camera, `portal.update` returns `not_visible` and hides the chain
      (`wl_set_object_visibility(PRJ_1, false, true)`, `result.hidden = true`). The next successful apply shows it again.
-    - **Crossing the portal plane:** `on_plane_cross` is the raw sign change of the camera distance to the
-      (infinite) plane, so it also fires when you walk past the *side* of a portal. `on_cross` is the accepted
-      one: the segment's hit point must lie inside the aperture (`hit_margin`, negative outside) and the projected
-      aperture must cover the whole viewport at a camera 25% of the portal size **before** the crossing point.
-      `portal.update` remembers the previous camera position and the last definite side per portal, holds the frame
-      after a fire (`cross_cooldown`), refuses a step above `max_step` (a player teleport, `cross_suppressed =
-      "step_span"`), and stops after `cross_limit` accepted crossings inside `cross_window` frames
-      (`cross_storm`). Pass `portal_moved = true` on the frame where you move the point props, or call
-      `WF.portal.reset_plane("PRJ_")`, to re-anchor that state. `cross_front_to_back` says which way the
-      segment passed the plane (reported, never filtered), and `cross_band = 50` refuses a crossing BACK
-      over the same plane until the camera has been that many cm past it (`cross_suppressed = "cross_band"`,
-      `cross_reach` says how deep it got) - the lever for the jitter when you stand at the boundary after
-      a teleport. The destination is the SAME portal, moved: `portal_offset = {x,y,z}` (cm) is added to
-      the position of every point prop on the frame whose crossing was ACCEPTED (`result.portal_move =
-      {points, offset, verified, max_error}`), the seam re-anchors that portal's state itself (so do
-      not pass `portal_moved = true` on the next frame), and `move_portal = false` keeps the portal
-      where it is - the one-end portal. `on_fullscreen` now fires once when the image
-      STARTS covering the screen and `on_fullscreen_exit` when it stops, so one pass cannot teleport you again
-      on the next frame. `WF.main.cross_test` is the same test for a caller that keeps its own state
-      (DOCUMENTATION.md section 5).
+    - **Crossing modes.** The default `aperture+cover` requires an inside hit and full
+      viewport coverage at a sample before the hit. The stationary setup uses
+      `aperture` so a sideways or rear crossing works too. The raw plane test
+      also detects passes outside the frame. Use `on_cross` for accepted crossings.
+    - **Moving the portal.** Supply `portal_offset` only when the point props
+      should travel after an accepted crossing. For an externally moved frame,
+      pass `portal_moved = true` once to reset the reference. Swapping the
+      environments leaves the frame fixed and preserves crossing history.
     - **Fullscreen commit band:** the latch ENTERS at 0.999 of the viewport area
       (`result.cover_ratio`) and EXITS at 0.995 (`cover_enter` / `cover_exit`) - two values,
       because `fills_screen` is one hair wide and a camera walking near the aperture edge
@@ -227,7 +234,10 @@ back, and stops on the first mismatch.
       close portals cannot flicker. A tie inside the band decides the picture but refuses the teleport
       (`ambiguous_portal`). Only the winner's callbacks run; a loser is hidden with one visibility call
       and reports `suppressed_by`. A portal that covers nothing draws its own shape, and a portal
-      behind the camera never wins.
+      behind the camera never wins. One exception: the portal the camera is PASSING THROUGH owns that
+      frame whatever its coverage measures, because on the crossing frame the camera is already past
+      its plane and coverage cannot see it — that is exactly the frame where the wrong image would
+      otherwise be shown.
 3. **Spawn quota:** the game spawns only about 3 new props per executed chunk. If the result is
    `spawn_quota`, run the same call again; existing objects are reused. A first run with many points (or after the
    layer was deleted) may need a few frames.
@@ -274,8 +284,12 @@ Usage:
 - **Live:** the user tested the pre-refactor build in the game with camera FOV 90; the cut and the
   restored render target are correct. The 2026-12-10 refactor (`WF.portal.update`, pure-Lua vectors,
   `WF.portal.*`) and the fixed box pool were executed and confirmed by the user in the live game on 2026-12-10 18:20 (+01:00).
-- **Offline** (Lua 5.3, and LuaJIT 2.1; see `docs/test_results.txt`):
-  - 8,852 checks pass by default (the box pool tests added ~1,500).
+- **v5 offline verification.** The rebuilt bundle passed the sandbox check.
+  The default suite passed 9,088 checks with zero failures, and
+  `tests/test_crossing_area_swap.lua` passed separately. The latter exercises
+  the repository example. Use the in-game checks in the stationary setup to
+  verify camera collision and frame timing.
+- **Earlier offline coverage** (see `docs/test_results.txt`).
   - Engine inputs are rounded to float32 (object positions, camera, UI scale, stored float options);
     all 9 named scenes still solve through `portal.update` (worst self-check 2.8e-5 px, worst error after
     the engine round trip 6.3e-5 px). The vector-backend mock is gone with the backend it tested.
@@ -293,6 +307,13 @@ Usage:
   - `portal` on a fake engine: parents, options, read-back, the box pool (an identity spare proven to cut nothing, reshape up and down with the spawn counter frozen, no writes to spares in the steady state, `pool_too_small` reported without creating props), no writes for invalid results,
     spawn quota, layer re-created after deletion (with and without child deletion), two portals with the same
     prefix, the pool resized when points are added or removed (boxes above the pool deleted), render size set when the render target is created.
+  - Pool rebuild after a POINT-COUNT change (regression found in review, 2026-12-11): the boxes the previous
+    shape used are returned to `IDENTITY_PARAMS`, so the rebuilt chain still draws exactly the polygon — 8 points
+    (4 boxes) shrunk to 3 (2 boxes) draws all of it, where before the fix the drawn region was 10 % too small and
+    20.8 px off, because the rebuilt chain forgot which boxes were in use.
+  - Reverse band across the dead zone (regression found in review, 2026-12-11): a crossing BACK whose previous
+    frame fell inside the plane dead zone is still refused by `cross_band`, because the source side is the last
+    definite side and not the side the camera is arriving at.
   - The bundle runs with the sandbox's missing functions removed (`tests/sandbox_check.lua`).
 - **Live on 2026-12-10 18:20 (+01:00), confirmed by the user:** the 2026-12-10 refactor and the box pool (`WF.portal.update` / `WF.portal.apply`, identity spares instead of deleting boxes, pure-Lua
   vectors, no `wl_vector_*` calls any more), the direct game-function calls, and the changes of 2026-12-04

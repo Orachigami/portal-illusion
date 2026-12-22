@@ -1397,10 +1397,18 @@ end
 local function walker(fake, cam, defaults)
   return function(x, y, yaw, per_call)
     cam.x, cam.y, cam.yaw = x, y or 0, yaw or 0
-    local opts = { layer = "Portal UI Layer", prefix = "PRJ_" }
+    local opts = {
+      layer = "Portal UI Layer",
+      prefix = "PRJ_",
+      -- These existing tests assert the original observed-segment behavior.
+      -- Prediction is covered separately with explicit cross_frames values.
+      cross_frames = 0,
+    }
     for src = 1, 2 do
       local extra = src == 1 and defaults or per_call
-      if extra then for k, v in pairs(extra) do opts[k] = v end end
+      if extra then
+        for k, v in pairs(extra) do opts[k] = v end
+      end
     end
     return portal.update(opts)
   end
@@ -1460,7 +1468,7 @@ test("loop: on_fullscreen fires on ENTER only, on_fullscreen_exit on EXIT", func
   check(r2.fullscreen_enter == false and r2.fullscreen_exit == false, "a second covering frame is an edge no more")
   local r3 = go(-4000, 0, 0, cb())
   check(r3.fills_screen == false and r3.fullscreen_exit == true, "the illusion ends at the EXIT edge")
-  check(enter == 1 and exit_edge == 1, "one ENTER, one EXIT (" .. enter .. "/" .. exit_edge .. ")")
+  check(enter == 0 and exit_edge == 0, "fullscreen latch edges do not invoke teleport callbacks")
   cases.uninstall()
 end)
 
@@ -1604,8 +1612,8 @@ test("loop: the latch ENTERS at 0.999 and EXITS at 0.995, so the coverage dip do
   local r5 = frame(0.9995)
   near(r5.cover_ratio, 0.9995, 1e-9, "measured ratio")
   check(r5.fullscreen_enter == true, "0.9995 crosses ENTER")
-  check(enter == 2 and exit_edge == 1, "two ENTERs, one EXIT (" .. enter .. "/" .. exit_edge ..
-    "): a boolean latch would have made three of each")
+    check(enter == 0 and exit_edge == 0,
+    "fullscreen latch edges do not invoke teleport callbacks")
   cases.uninstall()
 end)
 
@@ -1707,7 +1715,8 @@ function()
   check(out.hidden_by[1] == "B", "the loser is told to stop drawing this frame")
   local a, b = out.portals[1], out.portals[2]
   check(a.owns_screen == true and a.covers_screen == true, "the winner may draw and fire")
-  check(a.fullscreen_enter == true and eA == 1, "the winner's ENTER fired")
+  check(a.fullscreen_enter == true and eA == 0,
+    "the winner's latch ENTER is recorded; no fullscreen callback fires")
   check(a.committed_boxes == a.pool_size, "the winner drew the illusion, at identity")
   check(b.owns_screen == false and b.covers_screen == true, "B covers the screen but does not own it")
   check(b.fullscreen_enter == true and eB == 0, "its edge is computed, its callback is not called (J-3)")
@@ -1753,8 +1762,8 @@ test("arbitration: a near tie refuses the teleport and keeps the picture (J-1, J
     "the old owner is hidden this frame and says whose decision it was")
   check(eA == 0 and eB == 0, "no callback yet, for either portal")
   out = group({ A, B }, { arbitrate_band = 20 })
-  check(out.portals[2].fullscreen_enter == true and eB == 1 and eA == 0,
-    "its next covering frame ENTERS, and only the owner's callback runs (J-3)")
+  check(out.portals[2].fullscreen_enter == true and eB == 0 and eA == 0,
+    "its next covering frame ENTERS; fullscreen edges invoke no callbacks")
   cases.uninstall()
 end)
 
@@ -1820,7 +1829,8 @@ function()
   place(fake, PB, frustum_rect(300))
   out = group({ A, B }, { arbitrate = false })
   check(out.winner == nil and out.hidden_by[1] == nil, "no ownership decision, nothing hidden")
-  check(eB == 1 and out.portals[2].hidden == nil, "both fire, which is exactly what arbitration prevents")
+  check(eB == 0 and out.portals[2].hidden == nil,
+    "the window remains visible; fullscreen latch edges invoke no callbacks")
   cases.uninstall()
 end)
 
@@ -1831,17 +1841,17 @@ test("arbitration: a player teleport re-anchors every portal of the group (J-0)"
   local xa, xb = 0, 0
   local A, B = popts("PA_", PA, { name = "A", on_cross = function() xa = xa + 1 end }),
     popts("PB_", PB, { name = "B", on_cross = function() xb = xb + 1 end })
-  group({ A, B })                        -- frame 1: no previous position, nothing can cross
+  group({ A, B }, { cross_frames = 0 })  -- frame 1: anchor without prediction
   cam.x = 1000                           -- frame 2: the player teleports 1000 cm ahead
-  local out = group({ A, B })
+  local out = group({ A, B }, { cross_frames = 0 })
   check(out.portals[2].cross_fired == true, "B's default limit (4 x its size) accepts a 1000 cm segment")
   check(out.portals[1].cross_suppressed == "step_span", "A's smaller aperture rejects the same segment")
   check(xa == 0 and xb == 1, "one teleport, and a crossing answered for it")
   portal.clear_cache(); xa, xb = 0, 0
   cam.x = 0
-  group({ A, B })
+  group({ A, B }, { cross_frames = 0 })
   cam.x = 1000
-  out = group({ A, B }, { reanchor = true })
+  out = group({ A, B }, { cross_frames = 0, reanchor = true })
   check(xa == 0 and xb == 0, "with reanchor nothing fires: no portal answers from before the jump")
   check(out.portals[1].cross_suppressed == "reanchor" and out.portals[2].cross_suppressed == "reanchor",
     "and the gate applies to every portal, not only to the one being passed through")
@@ -1867,6 +1877,56 @@ test("arbitration: the camera is read once for the whole group, not per portal",
   cases.uninstall()
 end)
 
+test("arbitration: crossing owner is independent of portal list order", function()
+  local function run(reverse)
+    portal.clear_cache()
+    local near_pts = portal_rect(500, 0, 0, 200, 150)
+    local far_pts = portal_rect(800, 0, 0, 200, 150)
+    local fake, cam = cross_fake(near_pts, PA)
+
+    for k, p in ipairs(far_pts) do
+      local o = fake.new("Point", PB[k])
+      o.pos = p
+    end
+
+    local A = popts("PA_", PA, {
+      name = "A",
+      cross_mode = "aperture",
+      cross_frames = 0,
+      max_step = false,
+    })
+    local B = popts("PB_", PB, {
+      name = "B",
+      cross_mode = "aperture",
+      cross_frames = 0,
+      max_step = false,
+    })
+
+    local first, second = A, B
+    if reverse then first, second = B, A end
+
+    local out1 = group({ first, second })
+    cam.x = 900
+    local out2 = group({ first, second })
+
+    local fired = {}
+    for i = 1, #out2.portals do
+      local r = out2.portals[i]
+      if r.cross_fired then fired[#fired + 1] = r end
+    end
+
+    cases.uninstall()
+    check(#fired <= 1, "at most one crossing fires")
+    return out2.winner
+  end
+
+  local winner_ab = run(false)
+  local winner_ba = run(true)
+  check(winner_ab == winner_ba,
+    "crossing ownership does not depend on portal list order")
+end)
+
+
 -- ------------------------------------------------------------ section I: the reverse band
 -- I-3: after a crossing has teleported the player, standing at the boundary jitters: the next
 -- frame reads the camera a few cm past the plane, the frame after that reads it back on the far
@@ -1881,6 +1941,7 @@ test("crossing: the reverse band refuses the crossing back until the walk earns 
   portal.ensure_chain("PA_", portal.pool_for_points(4), UI)
   local fired = 0
   local o = popts("PA_", PA, { cross_mode = "aperture", cross_band = 50, cross_cooldown = 0,
+    cross_frames = 0,
     on_cross = function() fired = fired + 1 end })
   cam.x = 460
   portal.update(o)                     -- frame 1: nothing stored yet, nothing can cross
@@ -1915,6 +1976,7 @@ test("crossing: with no cross_band the crossing back fires, and the jitter ends 
   portal.ensure_chain("PA_", portal.pool_for_points(4), UI)
   local fired, storm = 0, false
   local o = popts("PA_", PA, { cross_mode = "aperture", cross_cooldown = 0,
+    cross_frames = 0,
     on_cross = function() fired = fired + 1 end })
   cam.x = 460
   portal.update(o)

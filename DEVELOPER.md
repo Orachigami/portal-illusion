@@ -35,7 +35,8 @@ so there is no cycle — the bundle's `require` is lazy, which is what lets
 ## 2. Build, run, test
 
 ```bash
-lua tests/test_all.lua                # 7,343 checks by default
+lua tests/test_all.lua                # default suite
+lua tests/test_crossing_area_swap.lua # area-swap example
 SEEDS=5000 lua tests/test_all.lua     # more random scenes
 lua tools/build_bundle.lua            # -> dist/game_bundle.lua
 lua tests/sandbox_check.lua           # bundle under sandbox constraints
@@ -86,7 +87,10 @@ Key algorithm decisions (read the module headers for the full reasoning):
   non-parallel strips intersect in a parallelogram containing the polygon; the
   intersection of all frames (and the screen) equals the polygon. Pairing
   `"best"` is exhaustive for ≤ 12 strips (fewest frames, then widest smallest
-  angle ≥ `PAIR_MIN_SIN = 0.2`, ~11.5°); `"adjacent"` pairs in edge order.
+  angle ≥ `PAIR_MIN_SIN = 0.2`, ~11.5°); above 12 strips — reachable from 9 points
+  upward, since a clipped N-gon can have N+4 edges — it falls back to the
+  `"adjacent"` order, which pairs in edge order and splits a pair below the
+  angle into two filler frames.
   Frame count: `ceil(strips/2) ≤ frames ≤ strips`.
 - **Relative transforms** (`frame_solver.lua`): `G_k = A_(k−1)⁻¹ ∘ A_k`, where
   `A_(k−1)` is recomposed from the decoded options, so rounding does not
@@ -273,7 +277,14 @@ Engine errors are Lua errors; `portal.update` catches them as `engine_error`.
   fills over ~`ceil((pool + 1) / 3)` frames: `chain.partial` marks an incomplete pool
   and `IMG` hangs under the deepest box that exists, so the portal works from frame 1.
   Boxes are deleted only when the pool itself shrinks (fewer points) — never on a
-  shape change. `apply_chain(result, opts)` — pool from
+  shape change. A chain record rebuilt by `ensure_chain` (pool changed with the point
+  count, or a cached object went away) CARRIES the previous record's `used` count
+  forward: the boxes are the same props, so a box that was a used frame of the old shape
+  still carries its transform, and carrying `used` is what makes `apply_chain` return it
+  to `IDENTITY_PARAMS` as a spare. Starting the new record at `used = 0` leaves that box
+  cutting the image until the shape happens to use it again (found in review 2026-12-11:
+  the drawn region was 10 % too small and 20.8 px off after 8 points shrank to 3).
+  `apply_chain(result, opts)` — pool from
   `result.diagnostics.point_count` (also stored as `result.pool_size`), writes the
   used boxes + image (+ render size when changed), then writes `IDENTITY_PARAMS` into
   exactly those boxes the previous apply used and this one does not (`chain.used`
@@ -292,18 +303,13 @@ Engine errors are Lua errors; `portal.update` catches them as `engine_error`.
 - Loop: `portal.apply(result, opts)` — `main.validate_result` first (nothing
   written when it fails: `invalid_result`), then `apply_chain`.
   `portal.update(opts)` is the single-portal entry point and `portal.update_all(input)`
-  the multi-portal one. The frame is split in three halves so that ownership can be decided
-  before anything is drawn (`PLAN_CROSSING.md` section E): `measure_portal` (point discovery →
-  `read_points` → `read_viewport` → `ui_model` → the plane test → `main.solve`, with NO callback
-  and no write) → `arbitrate` (the nearest candidate wins, sticky inside `arbitrate_band`, a tie
-  inside the band refuses the teleport) → `finish_portal` (the state rules, the fullscreen edge,
-  then the write — or the single visibility call for a loser). `portal.update` is measure + finish
-  with that portal as the owner, so nothing changes for a caller with one portal.
-  Since batch F the frame ends with one more step: after the callbacks, `portal.move_points`
-  (J-5, the destination) writes the point props when the crossing was ACCEPTED, and the state
-  re-anchors there and then - the seam moved the plane, so no next frame may measure an old
-  camera against a new one. `move_portal = false` skips it entirely (the one-end portal), and
-  an offset that is not three finite numbers writes nothing at all.
+  the multi-portal one. The normal path measures the crossing geometry before
+  `main.solve`, then dispatches callbacks in `finish_portal`. For multiple portals,
+  `arbitrate` chooses the owner between measurement and dispatch. A near tie
+  can suppress a crossing. The single stationary path below can dispatch earlier.
+  When `portal_offset` is configured, the loop snapshots the vector before callbacks
+  and moves the points after an accepted crossing unless `move_portal = false`.
+  A successful move resets the plane reference. An invalid offset skips the move.
   `crossing_read` is the read-only half of the crossing decision (side, candidate, state
   suppression), because arbitration has to know which portal the player is passing through before
   it can say who owns the picture; `accept_cross` recomputes the same values and advances the
@@ -314,12 +320,57 @@ Engine errors are Lua errors; `portal.update` catches them as `engine_error`.
   carries `frames`, `last_sign`, `cooldown`, `cross_frames`, `prev_camera`,
   `band_side` and `band_reach` (the side a fire armed the reverse band on, and the deepest
   distance seen on it - `crossing_read` measures it, `accept_cross` stores it, even for a
-  blocked portal), `fullscreen_committed`, `force_apply`, `arbitration_hidden`. `portal.ownership` is keyed by group
+  blocked portal), `fullscreen_committed`, `force_apply`, `arbitration_hidden`. The side a
+  crossing CAME FROM is `prev_distance`'s sign when the previous frame was definite, and the
+  stored `last_sign` when it fell inside the dead zone (the side the camera is arriving at is
+  the wrong one there, and using it let a return through the dead zone bypass `cross_band` -
+  fixed 2026-12-11). `portal.ownership` is keyed by group
   and holds the last winner. A COMMITTED frame never runs `apply_chain`, which is where
   `pool_size` usually comes from, so the loop sets `result.pool_size` itself.
   `portal.update` wraps its pass in one `pcall` so a `wl_*` error comes back as `engine_error`;
   `portal.update_all` protects each portal's two halves separately, so one broken prop does not
   cost the whole frame.
+
+### Stationary crossing order (v5)
+
+`WF.portal.fixed_plane_v5` indicates bundle support. The caller enables the
+behavior with `fixed_plane_sync = true`. See the [builder setup](DOCUMENTATION.md#stationary-portal-v5).
+
+1. **Sample the camera.** The default crossing endpoint is
+   `actual + (actual - previous) * cross_frames`, with a one-frame lead.
+   The UI always uses the measured camera. Set `cross_frames = 0` for a
+   stationary swap so stopping short cannot trigger a predicted crossing.
+2. **Resolve the side.** With fixed sync, aperture mode and zero lead, the
+   distance tolerance is `max(1e-10 * portal_size, 1e-14 * max(1, |x|, |y|, |z|))`
+   in world units, using the actual camera coordinates. In aperture mode with
+   zero lead and no explicit `prev_camera`, the loop retains a segment hit in
+   `pending_aperture` while the side is uncertain. A departure to the opposite
+   side can reuse that hit when its direction agrees and the new segment has
+   no hit. The callback then receives `cross.deferred_hit = true`. Departure
+   back to the original side does not count.
+3. **Dispatch once.** Early dispatch requires `portal.update`,
+   `fixed_plane_sync = true`, `cross_mode = "aperture"`, numeric `cross_frames = 0`,
+   a valid crossing record, and both `portal_offset` and `on_plane_cross` omitted.
+   `measure_portal` calls `accept_cross` and invokes `on_cross` on acceptance
+   before `main.solve`. `finish_portal` reuses `rec.early` so state advances once.
+   Adding a raw callback for logging changes the timing. Use the result fields
+   instead. Even a one-entry `update_all` uses the arbitration path.
+4. **Render.** After a successful area swap, call `uncommit` with the same
+   layer and prefix. It clears the latch and requests the solved shape on the
+   next successful apply, which can occur in this update. Coverage can latch
+   again later. The legacy fullscreen callbacks are ignored.
+
+Keep the plane reference across swaps. A collision-driven camera recovery
+through the aperture is a valid viewpoint change even when the player has
+walked around the frame. Filtering by player motion or arm length would also
+suppress valid camera-only crossings. The actor's gameplay area is a separate
+decision outside this rendering module.
+
+For diagnostics, set `debug = true` and inspect `PORTAL_DEBUG.frames` in the
+shared Lua context (default limit 300). Compare `camera_position` and
+`predicted_position` on the result, then check `cross_candidate`,
+`cross_suppressed` and `cross_fired`. A fired crossing records acceptance.
+Check the caller's swap result separately if either area failed to move.
 
 ### main.lua
 
@@ -422,8 +473,9 @@ remains offline evidence.
   fixed pool of `points + 4`, an identity spare proven to cut nothing —
   the emulated chain still equals the polygon and the image affine still
   equals the identity —, reshape up and down with the spawn counter frozen,
-  the write count per frame, and `pool_too_small` reported without creating
-  props), the named scenes through `portal.update` with float32 engine inputs,
+  the write count per frame, `pool_too_small` reported without creating
+  props, and a POOL REBUILD after a point-count change returning the boxes the
+  old shape used to identity), the named scenes through `portal.update` with float32 engine inputs,
   and the bound `frame_count <= pool_for_points(#points)` over 1,500 random
   scenes (worst observed: 5 boxes for 4 points).
 - `tests/sandbox_check.lua` runs `dist/game_bundle.lua` with the sandbox's
